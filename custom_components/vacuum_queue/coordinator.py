@@ -1,11 +1,12 @@
-"""The queue state machine for one vacuum."""
+"""Home Assistant adapter for the pure vacuum queue state machine."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from functools import wraps
 from typing import Any
 
 from homeassistant.core import Event, HomeAssistant, callback
@@ -17,23 +18,41 @@ from .const import (
     CONF_AREA_ID,
     CONF_MATCH_VALUES,
     CONF_SEGMENT_IDS,
-    FLUSH_ACTIVITIES,
     LOGGER,
     RESEND_DEBOUNCE_SECONDS,
     VACUUM_RETURN_TO_BASE,
 )
 from .mapping import DerivedMapping, async_derive_mapping
+from .queue_logic import (
+    HOME_ACTIVITIES,
+    DispatchRequest,
+    QueueState,
+    TrackerChange,
+    normalize_activity,
+    normalize_tracker_state,
+)
 from .store import VacuumQueueStore
 
 Listener = Callable[[], None]
 
 
-class VacuumQueueCoordinator:
-    """Own all queue behavior for a single configured vacuum.
+def _tracked_action(method):
+    """Retain an action task so config-entry unload can cancel it."""
 
-    The public interface is deliberately small. Callers mutate switches or
-    request an action; they never manipulate the queue sets directly.
-    """
+    @wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        task = asyncio.current_task()
+        self._action_tasks.add(task)
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            self._action_tasks.discard(task)
+
+    return wrapped
+
+
+class VacuumQueueCoordinator:
+    """Translate Home Assistant events into pure queue transitions."""
 
     def __init__(
         self,
@@ -49,53 +68,67 @@ class VacuumQueueCoordinator:
         self.tracker_entity_id = tracker_entity_id
         self.rooms = tuple(dict(room) for room in rooms)
         self._rooms_by_area = {
-            room[CONF_AREA_ID]: room for room in self.rooms if room.get(CONF_AREA_ID)
-        }
-        self._match_to_area = {
-            value.strip().casefold(): room[CONF_AREA_ID]
+            room[CONF_AREA_ID]: room
             for room in self.rooms
-            for value in room.get(CONF_MATCH_VALUES, [])
-            if value.strip() and room.get(CONF_AREA_ID)
+            if isinstance(room.get(CONF_AREA_ID), str) and room[CONF_AREA_ID]
         }
+        self._match_to_area: dict[str, str] = {}
+        for room in self.rooms:
+            area_id = room.get(CONF_AREA_ID)
+            if not isinstance(area_id, str) or not area_id:
+                continue
+            for value in room.get(CONF_MATCH_VALUES) or ():
+                if not isinstance(value, str):
+                    continue
+                key = value.strip().casefold()
+                if key:
+                    # Ambiguous duplicates resolve deterministically to the
+                    # first configured room, matching derived mapping behavior.
+                    self._match_to_area.setdefault(key, area_id)
 
+        self._state = QueueState(self._rooms_by_area)
         self._store = VacuumQueueStore(hass, entry_id)
         self._derived = DerivedMapping()
-        self._switches_on: set[str] = set()
-        self._last_cleaned: dict[str, float] = {}
-        self._done_this_run: set[str] = set()
-        self._current_area: str | None = None
-        self._run_active = False
-        self._vacuum_activity: str | None = None
-        self._resend_pending = False
         self._listeners: set[Listener] = set()
         self._unsubscribers: list[Callable[[], None]] = []
-        self._save_task: asyncio.Task[None] | None = None
+        self._operation_lock = asyncio.Lock()
+        self._unloading = False
+        self._action_tasks: set[asyncio.Task[Any]] = set()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._save_tasks: set[asyncio.Task[None]] = set()
+        self._save_lock = asyncio.Lock()
+        self._save_generation = 0
         self._resend_task: asyncio.Task[None] | None = None
+        self._resend_boundary_id: int | None = None
+        self._resend_failures = 0
 
     async def async_initialize(self) -> None:
         """Restore persisted queue state and begin observing HA state."""
         data = await self._store.async_load()
-        configured_areas = set(self._rooms_by_area)
-        self._switches_on = {
-            area_id
-            for area_id in data.get("switches_on", [])
-            if area_id in configured_areas
-        }
-        self._last_cleaned = {
-            area_id: float(timestamp)
-            for area_id, timestamp in data.get("last_cleaned", {}).items()
-            if area_id in configured_areas
-        }
+        if not isinstance(data, dict):
+            LOGGER.warning("Ignoring malformed Vacuum Queue store data")
+            data = {}
+
+        selected = data.get("switches_on", [])
+        if not isinstance(selected, (list, tuple, set)):
+            LOGGER.warning("Ignoring malformed persisted room selection")
+            selected = []
+        last_cleaned = data.get("last_cleaned", {})
+        if not isinstance(last_cleaned, Mapping):
+            LOGGER.warning("Ignoring malformed persisted cleaning history")
+            last_cleaned = {}
+        self._state.restore(selected, last_cleaned)
 
         self._rebuild_derived()
         tracker_state = self.hass.states.get(self.tracker_entity_id)
-        self._current_area = self._area_for_tracker_state(
-            tracker_state.state if tracker_state else None
+        self._apply_tracker_state(
+            tracker_state.state if tracker_state else None,
+            completed_at=time.time(),
         )
         vacuum_state = self.hass.states.get(self.vacuum_entity_id)
-        self._vacuum_activity = (
-            vacuum_state.state.casefold() if vacuum_state else None
-        )
+        if vacuum_state:
+            self._state.initialize_activity(vacuum_state.state)
+
         self._unsubscribers.extend(
             (
                 event_helper.async_track_state_change_event(
@@ -121,35 +154,65 @@ class VacuumQueueCoordinator:
         )
 
     async def async_unload(self) -> None:
-        """Stop listeners and finish the last persistence write."""
+        """Stop listeners, drain work, and finish the last persistence write."""
+        if self._unloading:
+            return
+        self._unloading = True
         for unsubscribe in self._unsubscribers:
             unsubscribe()
         self._unsubscribers.clear()
-        for task in (self._resend_task, self._save_task):
-            if task:
-                task.cancel()
-        for task in (self._resend_task, self._save_task):
-            if task:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        await self._store.async_save(
-            dict(self._last_cleaned), sorted(self._switches_on)
+        await self._async_cancel_resend()
+        current_task = asyncio.current_task()
+        pending_tasks = self._action_tasks | self._background_tasks
+        action_tasks = tuple(
+            task for task in pending_tasks if task is not current_task
         )
+        for task in action_tasks:
+            task.cancel()
+        if action_tasks:
+            await asyncio.gather(*action_tasks, return_exceptions=True)
+        async with self._operation_lock:
+            save_tasks = tuple(self._save_tasks)
+            if save_tasks:
+                await asyncio.gather(*save_tasks, return_exceptions=True)
+            await self._async_save_now()
 
     @property
     def room_ids(self) -> tuple[str, ...]:
         """Return configured areas in configuration order."""
-        return tuple(self._rooms_by_area)
+        return self._state.room_ids
 
     @property
     def is_active(self) -> bool:
-        """Whether an explicit run is currently owned by the coordinator."""
-        return self._run_active
+        """Whether the coordinator owns an active cleaning run."""
+        return self._state.is_active
 
     @property
     def current_area(self) -> str | None:
-        """Return the mapped area reported by the tracker."""
-        return self._current_area
+        """Return the actionable assignment, falling back to tracker location."""
+        if self._state.is_active and self._state.in_flight_area:
+            return self._state.in_flight_area
+        return self._state.observed_area
+
+    @property
+    def is_return_pending(self) -> bool:
+        """Whether a successful return request is awaiting a home state."""
+        return self._state.is_return_requested
+
+    @property
+    def observed_area(self) -> str | None:
+        """Return the latest mapped tracker location without queue semantics."""
+        return self._state.observed_area
+
+    @property
+    def assigned_area(self) -> str | None:
+        """Return the room the coordinator believes it dispatched."""
+        return self._state.in_flight_area
+
+    @property
+    def can_skip(self) -> bool:
+        """Whether Skip has a known coordinator assignment to remove."""
+        return self._state.skip_candidate is not None
 
     def room_name(self, area_id: str) -> str:
         """Return a configured room name, falling back to the area ID."""
@@ -164,13 +227,15 @@ class VacuumQueueCoordinator:
     @callback
     def _async_area_registry_changed(self, event: Event) -> None:
         """Refresh room entities when their area is updated."""
+        if self._unloading:
+            return
         area_id = event.data.get("area_id")
         if area_id is None or area_id in self._rooms_by_area:
             self._notify()
 
     def is_room_on(self, area_id: str) -> bool:
         """Return the switch state for one configured room."""
-        return area_id in self._switches_on
+        return area_id in self._state.selected_areas
 
     @callback
     def async_add_listener(self, listener: Listener) -> Callable[[], None]:
@@ -182,139 +247,293 @@ class VacuumQueueCoordinator:
 
         return remove
 
+    @_tracked_action
     async def async_start(self) -> None:
-        """Start a run and send the currently remaining queue."""
-        self._run_active = True
-        self._done_this_run.clear()
-        self._resend_pending = False
-        await self._send_remaining_or_return()
-        self._schedule_save()
-        self._notify()
-
-    async def async_skip(self) -> None:
-        """Skip the current room and continue with the remaining queue."""
-        if not self._run_active:
+        """Start a fresh run, prioritizing the vacuum's current room."""
+        if self._unloading:
             return
-        await self._pause()
-        if self._current_area:
-            self._complete_room(self._current_area)
-        await self._send_remaining_or_return()
-        self._schedule_save()
-        self._notify()
+        async with self._operation_lock:
+            if self._unloading or self._state.is_return_requested:
+                return
+            if self._state.is_active:
+                # A repeated Start never interrupts a tracked in-flight room.
+                # With no assignment it can retry a failed replacement or a
+                # return-to-base request that has no rooms left.
+                if self._state.selected_areas and self._state.in_flight_area:
+                    return
+            await self._async_cancel_resend()
+            if self._state.is_active:
+                request = self._state.prepare_dispatch("start_retry")
+            else:
+                request = self._state.start()
+            if not request.areas and not self._state.is_active:
+                self._schedule_save()
+                self._notify()
+                return
+            try:
+                await self._execute_dispatch(request)
+            finally:
+                self._schedule_save()
+                self._notify()
 
+    @_tracked_action
+    async def async_skip(self) -> None:
+        """Skip the dispatched current room and continue with the queue."""
+        if self._unloading or self._state.skip_candidate is None:
+            return
+        async with self._operation_lock:
+            if self._unloading:
+                return
+            target = self._state.skip_candidate
+            if target is None:
+                return
+            await self._pause()
+            await self._async_cancel_resend()
+            if self._state.skip_candidate != target:
+                # Movement won the race while pause was in flight.  Restart
+                # from the new current room instead of skipping the wrong one.
+                if self._state.is_active:
+                    try:
+                        await self._execute_dispatch(self._state.start())
+                    finally:
+                        self._schedule_save()
+                        self._notify()
+                return
+            request = self._state.skip(target, completed_at=time.time())
+            if request is None:
+                return
+            try:
+                await self._execute_dispatch(request)
+            finally:
+                self._schedule_save()
+                self._notify()
+
+    @_tracked_action
     async def async_return_home(self) -> None:
-        """Request that the vacuum returns home."""
+        """Request that the vacuum returns home and stop queue mutations."""
+        if self._unloading:
+            return
+        async with self._operation_lock:
+            if not self._unloading:
+                await self._async_request_return()
+                await self._async_cancel_resend()
+
+    @_tracked_action
+    async def handle_room_switch(self, area_id: str, is_on: bool) -> None:
+        """Apply room intent and schedule a safe replacement when needed."""
+        if self._unloading or area_id not in self._rooms_by_area:
+            return
+        async with self._operation_lock:
+            if self._unloading:
+                return
+            request: DispatchRequest | None = None
+            target = self._state.skip_candidate
+            if not is_on and target == area_id:
+                await self._pause()
+                await self._async_cancel_resend()
+                if self._state.skip_candidate == target:
+                    request = self._state.skip(target, completed_at=time.time())
+                    changed = True
+                elif self._state.is_active:
+                    request = self._state.start()
+                    changed = True
+                else:
+                    changed = False
+            else:
+                changed = self._state.set_room(area_id, is_on)
+
+            if changed:
+                self._schedule_save()
+                self._notify()
+
+            if request is not None:
+                try:
+                    await self._execute_dispatch(request)
+                finally:
+                    self._schedule_save()
+                    self._notify()
+                return
+
+            if (
+                changed
+                and self._state.is_active
+                and self._state.resend_pending
+                and self._state.safe_boundary_id is not None
+            ):
+                self._schedule_resend(self._state.safe_boundary_id)
+
+    def _schedule_exhausted_return(self) -> None:
+        """Finish an exhausted run without blocking a tracker callback."""
+        if self._unloading or not self._state.is_active:
+            return
+        task = asyncio.create_task(
+            self._async_finish_exhausted_run(),
+            name=f"vacuum_queue_finish_{self.entry_id}",
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _async_finish_exhausted_run(self) -> None:
+        try:
+            async with self._operation_lock:
+                if (
+                    self._unloading
+                    or not self._state.is_active
+                    or self._state.selected_areas
+                ):
+                    return
+                await self._execute_dispatch(
+                    self._state.prepare_dispatch("queue_complete")
+                )
+                self._schedule_save()
+                self._notify()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("Failed to return home after queue exhaustion")
+
+    async def _async_tracker_changed(self, event: Event) -> None:
+        """Apply a tracker state change and complete only assigned rooms."""
+        if self._unloading:
+            return
+        new_state = event.data.get("new_state")
+        old_observed = self._state.observed_area
+        change = self._apply_tracker_state(
+            new_state.state if new_state else None,
+            completed_at=time.time(),
+        )
+        if old_observed != self._state.observed_area:
+            self._notify()
+        if change.completed_area is not None:
+            self._schedule_save()
+        if self._state.observed_area is None:
+            # A failed return-to-base call uses the same retry machinery but
+            # must survive tracker telemetry loss; room replacement must not.
+            if not (
+                self._state.is_active
+                and self._state.resend_pending
+                and not self._state.selected_areas
+                and self._state.in_flight_area is None
+            ):
+                await self._async_cancel_resend()
+        elif change.resend_ready and self._is_cleaning():
+            self._schedule_resend(change_resend_boundary=True)
+        if change.run_exhausted and self._state.is_active:
+            await self._async_cancel_resend()
+            self._schedule_exhausted_return()
+
+    async def _async_vacuum_changed(self, event: Event) -> None:
+        """Handle activity transitions, including the home flush policy."""
+        if self._unloading:
+            return
+        new_state = event.data.get("new_state")
+        activity = normalize_activity(new_state.state if new_state else None)
+        old_activity = self._state.activity
+        arrived_home = self._state.update_activity(activity)
+        if arrived_home:
+            self._cancel_resend()
+            self._resend_failures = 0
+            self._schedule_save()
+            self._notify()
+            return
+        if (
+            activity != old_activity
+            and activity == "cleaning"
+            and self._state.is_active
+            and self._state.resend_pending
+            and (
+                self._state.in_flight_area is None
+                or self._state.safe_boundary_id is not None
+            )
+        ):
+            self._schedule_resend(self._state.safe_boundary_id)
+
+    @callback
+    def _async_registry_updated(self, event: Event) -> None:
+        """Re-derive mapping without treating remapping as tracker movement."""
+        if self._unloading:
+            return
+        self._rebuild_derived()
+        tracker_state = self.hass.states.get(self.tracker_entity_id)
+        area_id = self._area_for_tracker_state(
+            tracker_state.state if tracker_state else None
+        )
+        if self._state.remap(area_id):
+            self._notify()
+            if area_id is None:
+                self._cancel_resend()
+            elif self._state.resend_pending and self._is_cleaning():
+                self._schedule_resend(self._state.safe_boundary_id)
+
+    def _apply_tracker_state(
+        self, state: str | None, *, completed_at: float
+    ) -> TrackerChange:
+        area_id = self._area_for_tracker_state(state)
+        return self._state.observe(area_id, completed_at=completed_at)
+
+    def _rebuild_derived(self) -> None:
+        self._derived = async_derive_mapping(self.hass, self.vacuum_entity_id)
+
+    def _area_for_tracker_state(self, state: str | None) -> str | None:
+        key = normalize_tracker_state(state)
+        if key is None:
+            return None
+        return self._match_to_area.get(key) or self._derived.value_to_area.get(key)
+
+    async def _async_request_return(self) -> None:
+        """Issue return-to-base and commit the local run transition on success."""
         await self.hass.services.async_call(
             "vacuum",
             VACUUM_RETURN_TO_BASE,
             {"entity_id": self.vacuum_entity_id},
             blocking=True,
         )
-
-    async def handle_room_switch(self, area_id: str, is_on: bool) -> None:
-        """Apply a switch mutation and, when appropriate, resend the queue."""
-        if area_id not in self._rooms_by_area:
-            return
-        skipped_current = False
-        if is_on:
-            self._switches_on.add(area_id)
-        else:
-            self._switches_on.discard(area_id)
-            if self._run_active and area_id == self._current_area:
-                await self._pause()
-                self._complete_room(area_id)
-                self._resend_pending = False
-                skipped_current = True
-
+        self._state.request_return()
+        # Some vacuums do not emit a state change when asked to return while
+        # already docked/returning.  Do not leave stale armed rooms forever.
+        if self._state.activity in HOME_ACTIVITIES:
+            self._state.arrive_home()
         self._schedule_save()
         self._notify()
-        if skipped_current:
-            await self._send_remaining_or_return()
-        elif self._run_active and self._is_cleaning():
-            # Never replace the device's active command while a mapped room
-            # is in progress. The next command is sent after its tracker
-            # transition, so adding a room cannot interrupt that room.
-            if self._current_area:
-                self._resend_pending = True
-            else:
-                # Without a mapped current room there is no safe completion
-                # boundary. Defer until the tracker reports one again.
-                self._resend_pending = True
 
-    async def _async_tracker_changed(self, event: Event) -> None:
-        new_state = event.data.get("new_state")
-        old_area = self._current_area
-        self._current_area = self._area_for_tracker_state(
-            new_state.state if new_state else None
-        )
-        if (
-            self._run_active
-            and old_area
-            and self._current_area
-            and old_area != self._current_area
-        ):
-            self._complete_room(old_area)
-            self._schedule_save()
-            self._notify()
-            if self._resend_pending and self._is_cleaning():
-                self._resend_pending = False
-                self._schedule_resend()
-
-    async def _async_vacuum_changed(self, event: Event) -> None:
-        new_state = event.data.get("new_state")
-        old_activity = self._vacuum_activity
-        new_activity = new_state.state.casefold() if new_state else None
-        self._vacuum_activity = new_activity
-        if (
-            new_activity in FLUSH_ACTIVITIES
-            and new_activity != old_activity
-            and self._switches_on
-        ):
-            self._switches_on.clear()
-            self._done_this_run.clear()
-            self._run_active = False
-            self._resend_pending = False
-            self._schedule_save()
-            self._notify()
-
-    @callback
-    def _async_registry_updated(self, event: Event) -> None:
-        """Re-derive the segment mapping after robot-config changes."""
-        self._rebuild_derived()
-
-    def _rebuild_derived(self) -> None:
-        self._derived = async_derive_mapping(self.hass, self.vacuum_entity_id)
-
-    def _area_for_tracker_state(self, state: str | None) -> str | None:
-        if not state or state in ("unknown", "unavailable"):
-            return None
-        key = state.strip().casefold()
-        return self._match_to_area.get(key) or self._derived.value_to_area.get(key)
-
-    def _complete_room(self, area_id: str) -> None:
-        self._done_this_run.add(area_id)
-        self._switches_on.discard(area_id)
-        self._last_cleaned[area_id] = time.time()
-
-    def _remaining_areas(self) -> list[str]:
-        remaining = (
-            self._switches_on - self._done_this_run - {self._current_area}
-        )
-        return sorted(
-            remaining,
-            key=lambda area_id: (
-                self._last_cleaned.get(area_id, float("-inf")),
-                self.room_ids.index(area_id),
-            ),
-        )
-
-    async def _send_remaining_or_return(self) -> None:
-        areas = self._remaining_areas()
-        if not areas:
-            self._run_active = False
-            await self.async_return_home()
+    async def _execute_dispatch(self, request: DispatchRequest) -> None:
+        if not request.areas:
+            if not self._state.is_active:
+                return
+            try:
+                await self._async_request_return()
+            except Exception:
+                self._state.mark_retry_required()
+                self._schedule_failed_retry()
+                raise
             return
-        await self._clean_areas(areas)
+        observed_before_dispatch = self._state.observed_area
+        try:
+            await self._clean_areas(list(request.areas))
+        except Exception:
+            self._state.dispatch_failed(request)
+            if self._resend_task is not asyncio.current_task():
+                self._schedule_failed_retry()
+            raise
+        self._state.dispatch_succeeded(request)
+        if (
+            observed_before_dispatch in request.areas
+            and self._state.observed_area is not None
+            and self._state.observed_area != observed_before_dispatch
+        ):
+            self._state.acknowledge_dispatch_movement(
+                observed_before_dispatch,
+                self._state.observed_area,
+                completed_at=time.time(),
+            )
+        self._resend_failures = 0
+        if self._state.is_active and not self._state.selected_areas:
+            try:
+                await self._async_request_return()
+            except Exception:
+                self._state.mark_retry_required()
+                self._schedule_failed_retry()
+                raise
 
     async def _clean_areas(self, areas: list[str]) -> None:
         try:
@@ -328,22 +547,53 @@ class VacuumQueueCoordinator:
         except HomeAssistantError as err:
             LOGGER.warning("clean_area failed for %s: %s", areas, err)
 
-        segment_ids: list[str] = []
+        segments_by_area: dict[str, list[str]] = {}
         for area_id in areas:
             room = self._rooms_by_area[area_id]
+            configured_segments = room.get(CONF_SEGMENT_IDS)
+            if configured_segments is None:
+                configured_segments = []
+            if isinstance(configured_segments, (str, bytes)) or not isinstance(
+                configured_segments, (list, tuple, set)
+            ):
+                raise HomeAssistantError(
+                    f"Invalid fallback segment IDs for {area_id}"
+                )
             candidates = [
-                *room.get(CONF_SEGMENT_IDS, []),
+                *configured_segments,
                 *self._derived.area_to_segments.get(area_id, []),
             ]
-            segment_ids.extend(
-                str(segment)
+            if any(
+                segment is None
+                or isinstance(segment, (dict, list, tuple, set))
                 for segment in candidates
-                if str(segment) not in segment_ids
+            ):
+                raise HomeAssistantError(
+                    f"Invalid fallback segment IDs for {area_id}"
+                )
+            segments_by_area[area_id] = list(
+                dict.fromkeys(
+                    str(segment).strip()
+                    for segment in candidates
+                    if str(segment).strip()
+                )
             )
-        if not segment_ids:
+
+        missing = [
+            area_id for area_id, segments in segments_by_area.items() if not segments
+        ]
+        if missing:
             raise HomeAssistantError(
-                "vacuum.clean_area failed and no fallback segment IDs are available"
+                "vacuum.clean_area failed and fallback segments are missing for "
+                + ", ".join(missing)
             )
+        segment_ids = list(
+            dict.fromkeys(
+                segment
+                for area_id in areas
+                for segment in segments_by_area[area_id]
+            )
+        )
         await self.hass.services.async_call(
             "vacuum",
             "send_command",
@@ -361,39 +611,147 @@ class VacuumQueueCoordinator:
         )
 
     def _is_cleaning(self) -> bool:
-        return self._vacuum_activity == "cleaning"
+        return self._state.activity == "cleaning"
 
-    def _schedule_resend(self) -> None:
-        if self._resend_task and not self._resend_task.done():
-            self._resend_task.cancel()
-        self._resend_task = asyncio.create_task(self._async_delayed_resend())
+    def _cancel_resend(self) -> asyncio.Task[None] | None:
+        task = self._resend_task
+        self._resend_task = None
+        self._resend_boundary_id = None
+        if (
+            task
+            and not task.done()
+            and task is not asyncio.current_task()
+        ):
+            task.cancel()
+        return task
 
-    async def _async_delayed_resend(self) -> None:
+    async def _async_cancel_resend(self) -> None:
+        task = self._cancel_resend()
+        if task and task is not asyncio.current_task():
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def _schedule_resend(
+        self,
+        boundary_id: int | None = None,
+        *,
+        change_resend_boundary: bool = False,
+        retry: bool = False,
+        delay: float = RESEND_DEBOUNCE_SECONDS,
+    ) -> None:
+        if self._unloading:
+            return
+        if change_resend_boundary:
+            boundary_id = self._state.safe_boundary_id
+        if not retry and boundary_id is None:
+            return
+        self._cancel_resend()
+        self._resend_boundary_id = boundary_id
+        self._resend_task = asyncio.create_task(
+            self._async_delayed_resend(
+                boundary_id, retry=retry, delay=delay
+            ),
+            name=f"vacuum_queue_resend_{self.entry_id}",
+        )
+
+    def _schedule_failed_retry(self) -> None:
+        """Retry a failed paused replacement or exhausted-queue return."""
+        if (
+            not self._unloading
+            and self._state.is_active
+            and self._state.resend_pending
+        ):
+            delay = min(
+                30.0,
+                RESEND_DEBOUNCE_SECONDS * (2**self._resend_failures),
+            )
+            self._resend_failures += 1
+            if self._resend_failures <= 3:
+                self._schedule_resend(retry=True, delay=delay)
+
+    async def _async_delayed_resend(
+        self,
+        boundary_id: int | None,
+        *,
+        retry: bool,
+        delay: float,
+    ) -> None:
         try:
-            await asyncio.sleep(RESEND_DEBOUNCE_SECONDS)
-            if self._run_active and self._is_cleaning():
-                # The current mapped room has finished. Pause so the device's
-                # active command can be safely replaced with the updated queue
-                # (adding a room must not interrupt a partly-cleaned room).
-                await self._pause()
-                await self._send_remaining_or_return()
+            await asyncio.sleep(delay)
+            async with self._operation_lock:
+                if self._unloading or not (
+                    self._state.is_active and self._state.resend_pending
+                ):
+                    return
+                if self._state.activity in HOME_ACTIVITIES:
+                    return
+                if not retry:
+                    if (
+                        boundary_id is None
+                        or self._state.safe_boundary_id != boundary_id
+                        or not self._is_cleaning()
+                    ):
+                        return
+                    await self._pause()
+                    if (
+                        self._state.safe_boundary_id != boundary_id
+                        or self._state.observed_area is None
+                    ):
+                        return
+                if self._unloading or self._state.activity in {
+                    "error",
+                    "unavailable",
+                }:
+                    return
+                request = self._state.prepare_dispatch("retry" if retry else "resend")
+                await self._execute_dispatch(request)
+                self._resend_failures = 0
+                self._schedule_save()
+                self._notify()
         except asyncio.CancelledError:
             raise
+        except Exception:
+            # Keep queue intent and retry a bounded number of times.  The
+            # replacement request includes the in-flight room, so retrying is
+            # safer than leaving the vacuum paused with only the old tail.
+            LOGGER.exception("Failed to resend the Vacuum Queue command")
+            if self._resend_task is asyncio.current_task():
+                self._schedule_failed_retry()
 
     def _schedule_save(self) -> None:
-        if self._save_task and not self._save_task.done():
-            self._save_task.cancel()
-        self._save_task = asyncio.create_task(self._async_delayed_save())
+        if self._unloading:
+            return
+        self._save_generation += 1
+        task = asyncio.create_task(
+            self._async_delayed_save(self._save_generation),
+            name=f"vacuum_queue_save_{self.entry_id}",
+        )
+        self._save_tasks.add(task)
+        task.add_done_callback(self._save_tasks.discard)
 
-    async def _async_delayed_save(self) -> None:
+    async def _async_delayed_save(self, generation: int) -> None:
         try:
             await asyncio.sleep(0.2)
-            await self._store.async_save(
-                dict(self._last_cleaned), sorted(self._switches_on)
-            )
+            async with self._save_lock:
+                if generation != self._save_generation:
+                    return
+                await self._async_save_now()
         except asyncio.CancelledError:
             raise
+        except Exception:
+            LOGGER.exception("Failed to save Vacuum Queue state")
+
+    async def _async_save_now(self) -> None:
+        await self._store.async_save(
+            self._state.last_cleaned,
+            sorted(self._state.selected_areas),
+        )
 
     def _notify(self) -> None:
+        if self._unloading:
+            return
         for listener in tuple(self._listeners):
-            listener()
+            try:
+                listener()
+            except Exception:
+                LOGGER.exception("Vacuum Queue listener failed")

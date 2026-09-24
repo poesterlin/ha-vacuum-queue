@@ -7,6 +7,8 @@ from typing import Final
 
 from homeassistant.const import Platform
 
+from .queue_logic import HOME_ACTIVITIES
+
 DOMAIN: Final = "vacuum_queue"
 LOGGER: Final = logging.getLogger(__package__)
 
@@ -25,9 +27,7 @@ SERVICE_RETURN_HOME: Final = "return_home"
 VACUUM_RETURN_TO_BASE: Final = "return_to_base"
 
 # Activities that count as "came home" and flush the queue (ADR-0008).
-FLUSH_ACTIVITIES: Final[frozenset[str]] = frozenset(
-    {"returning", "returning_to_dock", "docked", "charging"}
-)
+FLUSH_ACTIVITIES: Final[frozenset[str]] = HOME_ACTIVITIES
 
 # Debounce window before a resend of the remaining queue is issued (ADR-0007).
 RESEND_DEBOUNCE_SECONDS: Final = 2.0

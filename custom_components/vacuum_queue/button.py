@@ -66,7 +66,11 @@ class VacuumQueueActionButton(ButtonEntity):
             "current_room": (
                 self._coordinator.room_name(current_area) if current_area else None
             ),
+            "observed_area": self._coordinator.observed_area,
+            "assigned_area": self._coordinator.assigned_area,
+            "can_skip": self._coordinator.can_skip,
             "queue_active": self._coordinator.is_active,
+            "return_pending": self._coordinator.is_return_pending,
         }
 
     @callback

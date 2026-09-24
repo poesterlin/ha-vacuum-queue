@@ -250,6 +250,9 @@ class VacuumQueueCard extends HTMLElement {
 
   _queueStatus(skipState, roomEntries) {
     const labels = this._labels();
+    if (skipState?.attributes?.return_pending) {
+      return labels.return_home;
+    }
     if (skipState?.attributes?.queue_active) {
       const currentRoom = skipState.attributes.current_room;
       return currentRoom
@@ -319,15 +322,20 @@ class VacuumQueueCard extends HTMLElement {
     root.append(roomsSection);
 
     const currentRoom = skipState?.attributes?.current_room;
+    const returnPending = skipState?.attributes?.return_pending === true;
     const actions = element("div", "actions");
-    const start = this._renderAction("start", "mdi:play-circle-outline", labels.start);
-    const canSkip = skipState?.attributes?.queue_active === true && Boolean(currentRoom);
+    const start = returnPending
+      ? null
+      : this._renderAction("start", "mdi:play-circle-outline", labels.start);
+    const canSkip = skipState?.attributes?.queue_active === true &&
+      (skipState.attributes.can_skip ?? Boolean(currentRoom));
     const skip = canSkip
       ? this._renderAction("skip", "mdi:skip-next", labels.skip, currentRoom)
       : null;
     if (start) actions.append(start);
     if (skip) actions.append(skip);
-    if (this._config.show_return_home && skipState?.attributes?.queue_active === true) {
+    if (this._config.show_return_home &&
+        (skipState?.attributes?.queue_active === true || returnPending)) {
       const returnHome = this._renderAction(
         "return_home",
         "mdi:home-import-outline",
