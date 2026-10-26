@@ -178,7 +178,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except ValueError:
                 return self.async_show_form(
                     step_id="rooms",
-                    data_schema=_room_schema(self.hass, self._area_ids, {}),
+                    data_schema=_room_schema(
+                        self.hass, self._area_ids, {}, self._derived
+                    ),
                     errors={"base": "invalid_segments"},
                 )
             return self.async_create_entry(
@@ -209,7 +211,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     @staticmethod
-    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlowHandler:
+    def async_get_options_flow(config_entry: ConfigEntry) -> VacuumQueueOptionsFlow:
         """Return the options flow for an existing entry."""
         return VacuumQueueOptionsFlow()
 
@@ -234,6 +236,12 @@ class VacuumQueueOptionsFlow(config_entries.OptionsFlowWithReload):
                     step_id="init",
                     data_schema=self._schema(settings),
                     errors={_AREA_IDS: "no_rooms"},
+                )
+            if self._vacuum_taken(self._base[CONF_VACUUM_ENTITY]):
+                return self.async_show_form(
+                    step_id="init",
+                    data_schema=self._schema(settings),
+                    errors={CONF_VACUUM_ENTITY: "already_configured"},
                 )
             return await self.async_step_rooms()
 
@@ -267,6 +275,15 @@ class VacuumQueueOptionsFlow(config_entries.OptionsFlowWithReload):
                     ),
                     errors={"base": "invalid_segments"},
                 )
+            vacuum_entity_id = self._base[CONF_VACUUM_ENTITY]
+            if vacuum_entity_id != self.config_entry.unique_id:
+                # Keep duplicate detection and the entry title in sync with
+                # the vacuum this entry controls.
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry,
+                    unique_id=vacuum_entity_id,
+                    title=vacuum_entity_id,
+                )
             return self.async_create_entry(
                 title="",
                 data={**self._base, CONF_ROOMS: rooms},
@@ -274,6 +291,18 @@ class VacuumQueueOptionsFlow(config_entries.OptionsFlowWithReload):
         return self.async_show_form(
             step_id="rooms",
             data_schema=_room_schema(self.hass, self._area_ids, existing, derived),
+        )
+
+    def _vacuum_taken(self, vacuum_entity_id: str) -> bool:
+        """Whether another entry already controls this vacuum."""
+        return any(
+            entry.entry_id != self.config_entry.entry_id
+            and (
+                entry.unique_id == vacuum_entity_id
+                or {**entry.data, **entry.options}.get(CONF_VACUUM_ENTITY)
+                == vacuum_entity_id
+            )
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
         )
 
     @staticmethod

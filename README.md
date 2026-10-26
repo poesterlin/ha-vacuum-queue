@@ -33,7 +33,9 @@ checked off before it was part of a successful cleaning command.
   not flush again.
 - **Explicit actions:** Start is a no-op while a room is already in flight;
   Skip records completion and continues; Return home stops replacement commands
-  and flushes when Home Assistant reports a home activity.
+  and flushes when Home Assistant reports a home activity. If the vacuum stops
+  somewhere else instead (`idle`, `paused`, `error`, ...), the pending return is
+  dropped, armed rooms are kept, and Start works again.
 
 If the vacuum's tracker reports a selected room at Start, that room is always
 first in the command. The same invariant is retained for replacement commands.
@@ -47,6 +49,14 @@ with the Python standard library:
 
 ```sh
 python3 -m unittest discover -s tests
+```
+
+Setup, config flow, services, entities and the Lovelace resource are tested
+against a real Home Assistant core (Python 3.14):
+
+```sh
+pip install -r requirements_test.txt
+python3 -m pytest
 ```
 
 ## Install with HACS

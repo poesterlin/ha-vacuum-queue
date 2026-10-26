@@ -484,7 +484,14 @@ class QueueState:
         new_activity = normalize_activity(activity)
         old_activity = self._activity
         self._activity = new_activity
-        if new_activity == old_activity or new_activity not in HOME_ACTIVITIES:
+        if new_activity == old_activity:
+            return False
+        if new_activity not in HOME_ACTIVITIES:
+            # A return that ends in idle/paused/error (or is overridden by a
+            # manual start) never reaches home; don't block Start forever.
+            # Telemetry loss is not evidence that the return was abandoned.
+            if new_activity not in (None, "unknown", "unavailable"):
+                self._return_requested = False
             return False
         self.arrive_home()
         return True

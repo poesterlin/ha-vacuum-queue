@@ -18,10 +18,34 @@
     },
     "error": {
       "no_rooms": "Select at least one room.",
-      "invalid_segments": "Segment IDs must be whole numbers separated by commas."
+      "invalid_segments": "Segment IDs must be whole numbers separated by commas.",
+      "already_configured": "This vacuum is already used by another Vacuum Queue."
     },
     "abort": {
       "already_configured": "This vacuum is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Vacuum Queue options",
+        "description": "Choose the vacuum, its current-room tracker, and the areas it should clean.",
+        "data": {
+          "vacuum_entity_id": "Vacuum",
+          "tracker_entity_id": "Current-room tracker",
+          "area_ids": "Rooms"
+        }
+      },
+      "rooms": {
+        "title": "Map tracker values",
+        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback.",
+        "data": {}
+      }
+    },
+    "error": {
+      "no_rooms": "Select at least one room.",
+      "invalid_segments": "Segment IDs must be whole numbers separated by commas.",
+      "already_configured": "This vacuum is already used by another Vacuum Queue."
     }
   }
 }

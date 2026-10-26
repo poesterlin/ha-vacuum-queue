@@ -34,6 +34,7 @@ class VacuumQueueActionButton(ButtonEntity):
     """A thin entity adapter for one coordinator action."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
 
     def __init__(
         self,
@@ -47,7 +48,6 @@ class VacuumQueueActionButton(ButtonEntity):
         self._attr_unique_id = f"{coordinator.entry_id}_{action}"
         self._attr_name = name
         self._attr_icon = icon
-        self._remove_listener = coordinator.async_add_listener(self._changed)
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -80,5 +80,5 @@ class VacuumQueueActionButton(ButtonEntity):
     async def async_press(self) -> None:
         await getattr(self._coordinator, f"async_{self._action}")()
 
-    async def async_will_remove_from_hass(self) -> None:
-        self._remove_listener()
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._coordinator.async_add_listener(self._changed))

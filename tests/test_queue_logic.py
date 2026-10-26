@@ -509,6 +509,34 @@ class ActivityTests(QueueTestCase):
         state.update_activity("returning")
         self.assertEqual(state.selected_areas, frozenset())
 
+    def test_abandoned_return_unblocks_start_and_keeps_rooms(self) -> None:
+        for activity in ("idle", "paused", "error", "cleaning"):
+            with self.subTest(activity=activity):
+                state, _ = self.started({"living_room"}, current="living_room")
+                state.update_activity("cleaning")
+                state.request_return()
+
+                self.assertFalse(state.update_activity(activity))
+                if activity == "cleaning":
+                    # Unchanged activity is not a transition.
+                    self.assertTrue(state.is_return_requested)
+                else:
+                    self.assertFalse(state.is_return_requested)
+                self.assertEqual(
+                    state.selected_areas, frozenset({"living_room"})
+                )
+
+    def test_telemetry_loss_does_not_cancel_return(self) -> None:
+        state, _ = self.started({"living_room"}, current="living_room")
+        state.update_activity("cleaning")
+        state.request_return()
+        for activity in ("unavailable", "unknown", None):
+            state.update_activity(activity)
+            self.assertTrue(state.is_return_requested)
+        state.update_activity("returning")
+        self.assertFalse(state.is_return_requested)
+        self.assertEqual(state.selected_areas, frozenset())
+
     def test_finish_run_then_home_clears_execution_state(self) -> None:
         state, _ = self.started({"living_room"}, current="living_room")
         state.finish_run()

@@ -1,0 +1,205 @@
+"""Setup, services, entities, and frontend registration against real HA."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.vacuum_queue import CARD_PATH, CARD_URL
+from custom_components.vacuum_queue.const import DOMAIN
+
+from helpers import TRACKER, VACUUM
+
+
+def _entity_ids(hass: HomeAssistant, entry: MockConfigEntry, domain: str) -> list[str]:
+    return sorted(
+        entity.entity_id
+        for entity in er.async_entries_for_config_entry(
+            er.async_get(hass), entry.entry_id
+        )
+        if entity.domain == domain
+    )
+
+
+async def test_setup_creates_entities_and_unloads(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    switches = _entity_ids(hass, entry, "switch")
+    buttons = _entity_ids(hass, entry, "button")
+    assert len(switches) == 2
+    assert len(buttons) == 3
+    for entity_id in switches:
+        assert hass.states.get(entity_id).state == "off"
+    skip = next(b for b in buttons if b.endswith("skip"))
+    assert hass.states.get(skip).attributes["queue_active"] is False
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert entry.entry_id not in hass.data[DOMAIN]
+
+
+async def test_switches_persist_across_reload(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    switch = _entity_ids(hass, entry, "switch")[0]
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switch}, blocking=True
+    )
+    assert hass.states.get(switch).state == "on"
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(switch).state == "on"
+
+
+async def test_start_service_dispatches_and_home_flushes(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    vacuum_calls: list[ServiceCall],
+    areas: dict[str, str],
+) -> None:
+    switches = _entity_ids(hass, entry, "switch")
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switches}, blocking=True
+    )
+    hass.states.async_set(TRACKER, "bath")
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
+    )
+    clean = [c for c in vacuum_calls if c.service == "clean_area"]
+    assert len(clean) == 1
+    # The tracker's current room goes first.
+    assert clean[0].data["cleaning_area_id"][0] == areas["Küche Bad"]
+    assert set(clean[0].data["cleaning_area_id"]) == set(areas.values())
+
+    hass.states.async_set(VACUUM, "cleaning")
+    await hass.async_block_till_done()
+    hass.states.async_set(VACUUM, "returning")
+    await hass.async_block_till_done()
+    for entity_id in switches:
+        assert hass.states.get(entity_id).state == "off"
+
+
+async def test_service_for_unknown_vacuum_raises(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN, "start", {"vacuum_entity_id": "vacuum.other"}, blocking=True
+        )
+
+
+async def test_abandoned_return_unblocks_start(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    vacuum_calls: list[ServiceCall],
+) -> None:
+    switches = _entity_ids(hass, entry, "switch")
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switches}, blocking=True
+    )
+    hass.states.async_set(VACUUM, "cleaning")
+    await hass.async_block_till_done()
+    await hass.services.async_call(
+        DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
+    )
+    await hass.services.async_call(
+        DOMAIN, "return_home", {"vacuum_entity_id": VACUUM}, blocking=True
+    )
+    skip = next(b for b in _entity_ids(hass, entry, "button") if b.endswith("skip"))
+    assert hass.states.get(skip).attributes["return_pending"] is True
+
+    # The vacuum gives up on the way home instead of docking.
+    hass.states.async_set(VACUUM, "idle")
+    await hass.async_block_till_done()
+    vacuum_calls.clear()
+    await hass.services.async_call(
+        DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
+    )
+    assert [c.service for c in vacuum_calls] == ["clean_area"]
+
+
+async def test_websocket_list(
+    hass: HomeAssistant, entry: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": f"{DOMAIN}/list"})
+    msg = await client.receive_json()
+    assert msg["success"]
+    [queue] = msg["result"]
+    assert queue["vacuum_entity_id"] == VACUUM
+    assert queue["device_id"]
+    assert len(queue["switches"]) == 2
+    assert len(queue["buttons"]) == 3
+
+
+async def _resource_urls(hass: HomeAssistant) -> list[str]:
+    resources = hass.data["lovelace"].resources
+    await resources.async_get_info()
+    return [item["url"] for item in resources.async_items()]
+
+
+@pytest.mark.parametrize("stored_url", [None, f"{CARD_PATH}?v=0.0.1", CARD_URL])
+async def test_lovelace_resource_is_registered_once(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    room_config: list[dict[str, Any]],
+    vacuum_calls: list[ServiceCall],
+    stored_url: str | None,
+) -> None:
+    # Simulate a restart: the resource from a previous run is only on disk.
+    items = [{"id": "other", "res_type": "module", "url": "/local/x.js"}]
+    if stored_url:
+        items.append({"id": "vq", "res_type": "module", "url": stored_url})
+    hass_storage["lovelace_resources"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": "lovelace_resources",
+        "data": {"items": items},
+    }
+    assert await async_setup_component(hass, "http", {})
+    assert await async_setup_component(hass, "lovelace", {})
+    hass.states.async_set(VACUUM, "docked")
+    MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=VACUUM,
+        data={
+            "vacuum_entity_id": VACUUM,
+            "tracker_entity_id": TRACKER,
+            "rooms": room_config,
+        },
+    ).add_to_hass(hass)
+    assert await async_setup_component(hass, DOMAIN, {})
+    await hass.async_block_till_done()
+
+    urls = await _resource_urls(hass)
+    assert "/local/x.js" in urls
+    assert [url for url in urls if url.startswith(CARD_PATH)] == [CARD_URL]
+
+
+async def test_disabled_entity_does_not_receive_updates(
+    hass: HomeAssistant, entry: MockConfigEntry, caplog: pytest.LogCaptureFixture
+) -> None:
+    switches = _entity_ids(hass, entry, "switch")
+    er.async_get(hass).async_update_entity(
+        switches[0], disabled_by=er.RegistryEntryDisabler.USER
+    )
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(switches[0]) is None
+
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switches[1]}, blocking=True
+    )
+    assert hass.states.get(switches[1]).state == "on"
+    assert "listener failed" not in caplog.text

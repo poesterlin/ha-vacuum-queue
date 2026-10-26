@@ -31,6 +31,7 @@ class VacuumQueueRoomSwitch(SwitchEntity):
     """A switch that represents whether a room is queued."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
 
     def __init__(
         self, coordinator: VacuumQueueCoordinator, area_id: str, order: int = 0
@@ -38,10 +39,8 @@ class VacuumQueueRoomSwitch(SwitchEntity):
         self._coordinator = coordinator
         self._area_id = area_id
         self._order = order
-        self._remove_listener = coordinator.async_add_listener(self._changed)
         self._attr_unique_id = f"{coordinator.entry_id}_{area_id}"
         self._attr_name = coordinator.room_name(area_id)
-        self._attr_suggested_area = area_id
         self._attr_icon = self._room_icon()
 
     def _room_icon(self) -> str:
@@ -79,5 +78,5 @@ class VacuumQueueRoomSwitch(SwitchEntity):
         self._attr_icon = self._room_icon()
         self.async_write_ha_state()
 
-    async def async_will_remove_from_hass(self) -> None:
-        self._remove_listener()
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._coordinator.async_add_listener(self._changed))

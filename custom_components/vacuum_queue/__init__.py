@@ -29,6 +29,8 @@ from .const import (
 )
 from .coordinator import VacuumQueueCoordinator
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
 SERVICE_SCHEMA = vol.Schema({vol.Required(CONF_VACUUM_ENTITY): cv.entity_id})
 
 CARD_PATH = "/api/{}/static/vacuum-queue-card.js".format(DOMAIN)
@@ -83,16 +85,24 @@ async def _register_ws(hass: HomeAssistant) -> None:
     hass.data[DOMAIN]["ws_registered"] = True
 
 
-def _card_version() -> str:
+def _read_card_version() -> str:
     """Return the manifest version for cache-busting the card URL."""
     manifest = json.loads((Path(__file__).parent / "manifest.json").read_text())
     return str(manifest.get("version", "0"))
 
 
+# Read at import time (HA imports integrations in an executor) so the event
+# loop never does blocking file I/O.
+CARD_URL = f"{CARD_PATH}?v={_read_card_version()}"
+
+
 async def _register_lovelace_resource(hass: HomeAssistant, lovelace: Any) -> None:
     """Register the card as a Lovelace module resource (storage mode)."""
-    url = f"{CARD_PATH}?v={_card_version()}"
+    url = CARD_URL
     resources = lovelace.resources
+    # The storage collection loads lazily; without this, async_items() is
+    # empty at startup and every restart would add a duplicate resource.
+    await resources.async_get_info()
     for resource in resources.async_items():
         if resource["url"].split("?")[0] == CARD_PATH:
             if resource["url"] != url:
@@ -119,19 +129,19 @@ async def _register_frontend(hass: HomeAssistant) -> None:
             ]
         )
     except (RuntimeError, ValueError):
-        _LOGGER.debug("Static path already registered", exc_info=True)
+        LOGGER.debug("Static path already registered", exc_info=True)
     lovelace = hass.data.get("lovelace")
     resource_mode = getattr(lovelace, "resource_mode", None)
     if lovelace is not None and resource_mode == "storage":
         try:
             await _register_lovelace_resource(hass, lovelace)
         except Exception:
-            _LOGGER.warning(
+            LOGGER.warning(
                 "Failed to register Lovelace resource, falling back", exc_info=True
             )
-            add_extra_js_url(hass, f"{CARD_PATH}?v={_card_version()}")
+            add_extra_js_url(hass, CARD_URL)
     else:
-        add_extra_js_url(hass, f"{CARD_PATH}?v={_card_version()}")
+        add_extra_js_url(hass, CARD_URL)
     hass.data[DOMAIN]["frontend_registered"] = True
 
 

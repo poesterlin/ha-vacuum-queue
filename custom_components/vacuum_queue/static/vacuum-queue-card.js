@@ -2,6 +2,10 @@
 
 const VACUUM_QUEUE_DOMAIN = "vacuum_queue";
 
+// A failed discovery (e.g. the integration loads after the dashboard) is
+// retried after this delay instead of sticking until a page reload.
+const DISCOVERY_RETRY_MS = 30000;
+
 const DEFAULT_LABELS = {
   rooms: "Rooms",
   actions: "Actions",
@@ -35,6 +39,8 @@ class VacuumQueueCard extends HTMLElement {
     this._entities = [];
     this._discoveryKey = null;
     this._discoveryDone = false;
+    this._discovering = false;
+    this._retryAt = 0;
     this._error = null;
     this._render();
   }
@@ -66,9 +72,17 @@ class VacuumQueueCard extends HTMLElement {
     if (!this._hass || !this._config) return;
 
     const requestedDevice = this._config.device_id || "auto";
-    if (this._discoveryKey === requestedDevice && this._discoveryDone) return;
+    if (this._discovering) return;
+    if (
+      this._discoveryKey === requestedDevice &&
+      this._discoveryDone &&
+      !(this._error && Date.now() >= this._retryAt)
+    ) {
+      return;
+    }
     this._discoveryKey = requestedDevice;
     this._discoveryDone = false;
+    this._discovering = true;
 
     try {
       let queues;
@@ -125,6 +139,8 @@ class VacuumQueueCard extends HTMLElement {
       this._finishDiscovery();
     } catch (error) {
       this._setError(error.message || "Unable to discover Vacuum Queue entities");
+    } finally {
+      this._discovering = false;
     }
   }
 
@@ -163,6 +179,7 @@ class VacuumQueueCard extends HTMLElement {
   _finishDiscovery() {
     this._discoveryDone = true;
     if (!this._entities.length) {
+      this._retryAt = Date.now() + DISCOVERY_RETRY_MS;
       this._error = `No Vacuum Queue switch or button entities found (device ${this._deviceId || "unknown"})`;
     } else {
       this._error = null;
@@ -172,6 +189,7 @@ class VacuumQueueCard extends HTMLElement {
 
   _setError(message) {
     this._error = message;
+    this._retryAt = Date.now() + DISCOVERY_RETRY_MS;
     this._entities = [];
     this._deviceId = null;
     this._discoveryDone = true;
@@ -353,9 +371,11 @@ if (!customElements.get("vacuum-queue-card")) {
 }
 
 window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "vacuum-queue-card",
-  name: "Vacuum Queue",
-  description: "Room switches and queue actions for Vacuum Queue.",
-  preview: true,
-});
+if (!window.customCards.some((card) => card.type === "vacuum-queue-card")) {
+  window.customCards.push({
+    type: "vacuum-queue-card",
+    name: "Vacuum Queue",
+    description: "Room switches and queue actions for Vacuum Queue.",
+    preview: true,
+  });
+}
