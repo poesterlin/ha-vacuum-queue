@@ -16,9 +16,13 @@ from homeassistant.helpers import event as event_helper
 
 from .const import (
     CONF_AREA_ID,
+    CONF_HEAVY_FAN_SPEED,
+    CONF_HEAVY_PASSES,
     CONF_MATCH_VALUES,
     CONF_SEGMENT_IDS,
+    DEFAULT_HEAVY_PASSES,
     LOGGER,
+    MAX_HEAVY_PASSES,
     RESEND_DEBOUNCE_SECONDS,
     VACUUM_RETURN_TO_BASE,
 )
@@ -34,6 +38,15 @@ from .queue_logic import (
 from .store import VacuumQueueStore
 
 Listener = Callable[[], None]
+
+
+def _fan_speed_value(value: str) -> str | int:
+    """Return a raw fan speed, as an int for numeric values.
+
+    Roborock-style payloads take a numeric speed, while other firmwares take a
+    name.  Accepting both keeps the per-room field vendor-neutral.
+    """
+    return int(value) if value.isdigit() else value
 
 
 def _tracked_action(method):
@@ -89,6 +102,7 @@ class VacuumQueueCoordinator:
         self._state = QueueState(self._rooms_by_area)
         self._store = VacuumQueueStore(hass, entry_id)
         self._derived = DerivedMapping()
+        self._heavy_mode = False
         self._listeners: set[Listener] = set()
         self._unsubscribers: list[Callable[[], None]] = []
         self._operation_lock = asyncio.Lock()
@@ -118,6 +132,7 @@ class VacuumQueueCoordinator:
             LOGGER.warning("Ignoring malformed persisted cleaning history")
             last_cleaned = {}
         self._state.restore(selected, last_cleaned)
+        self._heavy_mode = data.get("heavy_mode") is True
 
         self._rebuild_derived()
         tracker_state = self.hass.states.get(self.tracker_entity_id)
@@ -224,6 +239,26 @@ class VacuumQueueCoordinator:
         area = area_registry.async_get(self.hass).async_get_area(area_id)
         return area.icon if area else None
 
+    @property
+    def heavy_mode(self) -> bool:
+        """Whether selected rooms currently use their heavy profiles."""
+        return self._heavy_mode
+
+    def room_heavy_profile(self, area_id: str) -> tuple[int, str | None]:
+        """Return the configured heavy pass count and raw fan speed of a room."""
+        room = self._rooms_by_area.get(area_id, {})
+        passes = room.get(CONF_HEAVY_PASSES)
+        try:
+            passes = int(passes)
+        except (TypeError, ValueError):
+            passes = DEFAULT_HEAVY_PASSES
+        if not 1 <= passes <= MAX_HEAVY_PASSES:
+            passes = DEFAULT_HEAVY_PASSES
+        fan_speed = room.get(CONF_HEAVY_FAN_SPEED)
+        if not isinstance(fan_speed, str) or not fan_speed.strip():
+            return passes, None
+        return passes, fan_speed.strip()
+
     @callback
     def _async_area_registry_changed(self, event: Event) -> None:
         """Refresh room entities when their area is updated."""
@@ -317,6 +352,26 @@ class VacuumQueueCoordinator:
             if not self._unloading:
                 await self._async_request_return()
                 await self._async_cancel_resend()
+
+    @_tracked_action
+    async def async_set_heavy_mode(self, enabled: bool) -> None:
+        """Run every selected room with its heavy or normal profile."""
+        enabled = bool(enabled)
+        if self._unloading or enabled == self._heavy_mode:
+            return
+        async with self._operation_lock:
+            if self._unloading:
+                return
+            self._heavy_mode = enabled
+            self._schedule_save()
+            if self._state.mark_command_changed():
+                # The room list is unchanged, so the queue state machine
+                # cannot detect this edit; replace the running command once
+                # the debounce window closes.
+                self._schedule_resend(
+                    retry=True, delay=RESEND_DEBOUNCE_SECONDS
+                )
+            self._notify()
 
     @_tracked_action
     async def handle_room_switch(self, area_id: str, is_on: bool) -> None:
@@ -536,16 +591,20 @@ class VacuumQueueCoordinator:
                 raise
 
     async def _clean_areas(self, areas: list[str]) -> None:
-        try:
-            await self.hass.services.async_call(
-                "vacuum",
-                "clean_area",
-                {"entity_id": self.vacuum_entity_id, "cleaning_area_id": areas},
-                blocking=True,
-            )
-            return
-        except HomeAssistantError as err:
-            LOGGER.warning("clean_area failed for %s: %s", areas, err)
+        # ``vacuum.clean_area`` cannot express per-room passes or suction, so
+        # heavy mode always uses the segment command.  Normal mode keeps the
+        # native service as its fast path.
+        if not self._heavy_mode:
+            try:
+                await self.hass.services.async_call(
+                    "vacuum",
+                    "clean_area",
+                    {"entity_id": self.vacuum_entity_id, "cleaning_area_id": areas},
+                    blocking=True,
+                )
+                return
+            except HomeAssistantError as err:
+                LOGGER.warning("clean_area failed for %s: %s", areas, err)
 
         segments_by_area: dict[str, list[str]] = {}
         for area_id in areas:
@@ -586,24 +645,44 @@ class VacuumQueueCoordinator:
             raise HomeAssistantError(
                 "vacuum.clean_area failed and fallback segments are missing for "
                 + ", ".join(missing)
+                + (" (required in heavy mode)" if self._heavy_mode else "")
             )
-        segment_ids = list(
-            dict.fromkeys(
-                segment
-                for area_id in areas
-                for segment in segments_by_area[area_id]
-            )
-        )
         await self.hass.services.async_call(
             "vacuum",
             "send_command",
             {
                 "entity_id": self.vacuum_entity_id,
                 "command": "app_segment_clean",
-                "params": [{"segments": segment_ids, "repeat": 1}],
+                "params": self._segment_clean_params(areas, segments_by_area),
             },
             blocking=True,
         )
+
+    def _segment_clean_params(
+        self, areas: list[str], segments_by_area: Mapping[str, list[str]]
+    ) -> list[dict[str, Any]]:
+        """Build app_segment_clean entries grouped by consecutive profile.
+
+        Normal mode produces exactly one entry, as before.  Heavy mode splits
+        the rooms into runs of equal pass count and suction, so each room keeps
+        its own profile while the command stays ordered.
+        """
+        params: list[dict[str, Any]] = []
+        profile: tuple[int, str | None] | None = None
+        for area_id in areas:
+            passes, fan_speed = (
+                self.room_heavy_profile(area_id) if self._heavy_mode else (1, None)
+            )
+            if profile != (passes, fan_speed):
+                entry: dict[str, Any] = {"segments": [], "repeat": passes}
+                if fan_speed is not None:
+                    entry["fan_speed"] = _fan_speed_value(fan_speed)
+                params.append(entry)
+                profile = (passes, fan_speed)
+            params[-1]["segments"].extend(segments_by_area[area_id])
+        for entry in params:
+            entry["segments"] = list(dict.fromkeys(entry["segments"]))
+        return params
 
     async def _pause(self) -> None:
         await self.hass.services.async_call(
@@ -745,6 +824,7 @@ class VacuumQueueCoordinator:
         await self._store.async_save(
             self._state.last_cleaned,
             sorted(self._state.selected_areas),
+            self._heavy_mode,
         )
 
     def _notify(self) -> None:

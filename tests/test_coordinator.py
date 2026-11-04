@@ -49,6 +49,10 @@ const = types.ModuleType(f"{PACKAGE_NAME}.const")
 const.CONF_AREA_ID = "area_id"
 const.CONF_MATCH_VALUES = "match_values"
 const.CONF_SEGMENT_IDS = "segment_ids"
+const.CONF_HEAVY_PASSES = "heavy_passes"
+const.CONF_HEAVY_FAN_SPEED = "heavy_fan_speed"
+const.DEFAULT_HEAVY_PASSES = 2
+const.MAX_HEAVY_PASSES = 5
 const.LOGGER = logging.getLogger("vacuum_queue_test")
 const.RESEND_DEBOUNCE_SECONDS = 0.001
 const.VACUUM_RETURN_TO_BASE = "return_to_base"
@@ -122,16 +126,19 @@ class VacuumQueueStore:
     instances: list[VacuumQueueStore] = []
 
     def __init__(self, hass, entry_id: str) -> None:
-        self.saved: list[tuple[dict[str, float], list[str]]] = []
+        self.saved: list[tuple[dict[str, float], list[str], bool]] = []
         self.__class__.instances.append(self)
 
     async def async_load(self) -> dict[str, Any]:
         return {}
 
     async def async_save(
-        self, last_cleaned: dict[str, float], switches_on: list[str]
+        self,
+        last_cleaned: dict[str, float],
+        switches_on: list[str],
+        heavy_mode: bool = False,
     ) -> None:
-        self.saved.append((last_cleaned, switches_on))
+        self.saved.append((last_cleaned, switches_on, heavy_mode))
 
 
 store.VacuumQueueStore = VacuumQueueStore
@@ -675,6 +682,110 @@ class FallbackTests(CoordinatorTestCase):
         self.assertTrue(coordinator.is_room_on("living_room"))
         self.assertNotIn("living_room", coordinator._state.last_cleaned)
         self.assertEqual(coordinator.assigned_area, "living_room")
+
+
+class HeavyModeTests(CoordinatorTestCase):
+    def heavy_rooms(self) -> list[dict[str, Any]]:
+        configured = rooms()
+        configured[0]["segment_ids"] = [16]  # living_room
+        configured[0]["heavy_passes"] = 2
+        configured[0]["heavy_fan_speed"] = "104"
+        configured[1]["segment_ids"] = [17]  # kitchen
+        configured[1]["heavy_passes"] = 1
+        configured[2]["segment_ids"] = [18]  # bedroom
+        configured[2]["heavy_passes"] = 3
+        return configured
+
+    async def test_heavy_mode_sends_per_room_profiles(self) -> None:
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen", "bedroom"},
+            current="living_room",
+            room_config=self.heavy_rooms(),
+        )
+        await coordinator.async_set_heavy_mode(True)
+        await coordinator.async_start()
+
+        # clean_area cannot carry per-room parameters.
+        self.assertEqual(self.service_names(coordinator), ["send_command"])
+        self.assertEqual(
+            coordinator.hass.services.calls[-1][2]["params"],
+            [
+                {"segments": ["16"], "repeat": 2, "fan_speed": 104},
+                {"segments": ["17"], "repeat": 1},
+                {"segments": ["18"], "repeat": 3},
+            ],
+        )
+        self.assertTrue(coordinator.heavy_mode)
+
+    async def test_adjacent_equal_profiles_share_one_entry(self) -> None:
+        configured = self.heavy_rooms()
+        configured[1]["heavy_passes"] = 2
+        configured[1]["heavy_fan_speed"] = "104"
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen", "bedroom"},
+            current="living_room",
+            room_config=configured,
+        )
+        await coordinator.async_set_heavy_mode(True)
+        await coordinator.async_start()
+
+        self.assertEqual(
+            coordinator.hass.services.calls[-1][2]["params"],
+            [
+                {"segments": ["16", "17"], "repeat": 2, "fan_speed": 104},
+                {"segments": ["18"], "repeat": 3},
+            ],
+        )
+
+    async def test_normal_mode_keeps_the_native_area_service(self) -> None:
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen"},
+            current="living_room",
+            room_config=self.heavy_rooms(),
+        )
+
+        await coordinator.async_start()
+
+        self.assertEqual(self.service_names(coordinator), ["clean_area"])
+        self.assertEqual(
+            coordinator.hass.services.calls[-1][2]["cleaning_area_id"],
+            ["living_room", "kitchen"],
+        )
+
+    async def test_enabling_heavy_mode_replaces_the_running_command(self) -> None:
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen"},
+            current="living_room",
+            activity="cleaning",
+            room_config=self.heavy_rooms(),
+        )
+        await coordinator.async_start()
+        self.assertEqual(self.service_names(coordinator), ["clean_area"])
+
+        await coordinator.async_set_heavy_mode(True)
+        task = coordinator._resend_task
+        self.assertIsNotNone(task)
+        await asyncio.wait_for(task, timeout=0.5)
+
+        self.assertEqual(
+            self.service_names(coordinator), ["clean_area", "send_command"]
+        )
+        self.assertEqual(
+            coordinator.hass.services.calls[-1][2]["params"],
+            [
+                {"segments": ["16"], "repeat": 2, "fan_speed": 104},
+                {"segments": ["17"], "repeat": 1},
+            ],
+        )
+        self.assertFalse(coordinator._state.resend_pending)
+
+    async def test_heavy_mode_is_persisted(self) -> None:
+        coordinator = self.make_coordinator(selected={"living_room"})
+
+        await coordinator.async_set_heavy_mode(True)
+        await coordinator._async_save_now()
+
+        self.assertTrue(coordinator._store.saved[-1][2])
 
 
 class AsyncLifecycleTests(CoordinatorTestCase):

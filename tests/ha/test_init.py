@@ -28,15 +28,40 @@ def _entity_ids(hass: HomeAssistant, entry: MockConfigEntry, domain: str) -> lis
     )
 
 
+def _is_heavy_switch(hass: HomeAssistant, entity_id: str) -> bool:
+    state = hass.states.get(entity_id)
+    return bool(state and state.attributes.get("mode_switch"))
+
+
+def _room_switches(hass: HomeAssistant, entry: MockConfigEntry) -> list[str]:
+    """Return room switches, excluding the heavy-mode switch."""
+    return [
+        entity_id
+        for entity_id in _entity_ids(hass, entry, "switch")
+        if not _is_heavy_switch(hass, entity_id)
+    ]
+
+
+def _heavy_switch(hass: HomeAssistant, entry: MockConfigEntry) -> str:
+    return next(
+        entity_id
+        for entity_id in _entity_ids(hass, entry, "switch")
+        if _is_heavy_switch(hass, entity_id)
+    )
+
+
 async def test_setup_creates_entities_and_unloads(
     hass: HomeAssistant, entry: MockConfigEntry
 ) -> None:
     switches = _entity_ids(hass, entry, "switch")
     buttons = _entity_ids(hass, entry, "button")
-    assert len(switches) == 2
+    assert len(switches) == 3
+    assert len(_room_switches(hass, entry)) == 2
     assert len(buttons) == 3
     for entity_id in switches:
         assert hass.states.get(entity_id).state == "off"
+    heavy = _heavy_switch(hass, entry)
+    assert hass.states.get(heavy).attributes["heavy_mode"] is False
     skip = next(b for b in buttons if b.endswith("skip"))
     assert hass.states.get(skip).attributes["queue_active"] is False
 
@@ -49,15 +74,18 @@ async def test_setup_creates_entities_and_unloads(
 async def test_switches_persist_across_reload(
     hass: HomeAssistant, entry: MockConfigEntry
 ) -> None:
-    switch = _entity_ids(hass, entry, "switch")[0]
+    room = _room_switches(hass, entry)[0]
+    heavy = _heavy_switch(hass, entry)
     await hass.services.async_call(
-        "switch", "turn_on", {"entity_id": switch}, blocking=True
+        "switch", "turn_on", {"entity_id": [room, heavy]}, blocking=True
     )
-    assert hass.states.get(switch).state == "on"
+    assert hass.states.get(room).state == "on"
+    assert hass.states.get(heavy).state == "on"
 
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
-    assert hass.states.get(switch).state == "on"
+    assert hass.states.get(room).state == "on"
+    assert hass.states.get(heavy).state == "on"
 
 
 async def test_start_service_dispatches_and_home_flushes(
@@ -66,7 +94,7 @@ async def test_start_service_dispatches_and_home_flushes(
     vacuum_calls: list[ServiceCall],
     areas: dict[str, str],
 ) -> None:
-    switches = _entity_ids(hass, entry, "switch")
+    switches = _room_switches(hass, entry)
     await hass.services.async_call(
         "switch", "turn_on", {"entity_id": switches}, blocking=True
     )
@@ -90,6 +118,36 @@ async def test_start_service_dispatches_and_home_flushes(
         assert hass.states.get(entity_id).state == "off"
 
 
+async def test_heavy_mode_sends_per_room_segment_command(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    vacuum_calls: list[ServiceCall],
+) -> None:
+    await hass.services.async_call(
+        "switch",
+        "turn_on",
+        {"entity_id": _room_switches(hass, entry)},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "switch",
+        "turn_on",
+        {"entity_id": _heavy_switch(hass, entry)},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
+    )
+
+    # clean_area cannot carry per-room parameters, so heavy mode skips it.
+    assert [c.service for c in vacuum_calls] == ["send_command"]
+    params = vacuum_calls[0].data["params"]
+    assert [entry["repeat"] for entry in params] == [2, 2]
+    assert [entry["segments"] for entry in params] == [["16"], ["17"]]
+    assert params[0]["fan_speed"] == 104
+    assert "fan_speed" not in params[1]
+
+
 async def test_service_for_unknown_vacuum_raises(
     hass: HomeAssistant, entry: MockConfigEntry
 ) -> None:
@@ -104,7 +162,7 @@ async def test_abandoned_return_unblocks_start(
     entry: MockConfigEntry,
     vacuum_calls: list[ServiceCall],
 ) -> None:
-    switches = _entity_ids(hass, entry, "switch")
+    switches = _room_switches(hass, entry)
     await hass.services.async_call(
         "switch", "turn_on", {"entity_id": switches}, blocking=True
     )
@@ -139,7 +197,7 @@ async def test_websocket_list(
     [queue] = msg["result"]
     assert queue["vacuum_entity_id"] == VACUUM
     assert queue["device_id"]
-    assert len(queue["switches"]) == 2
+    assert len(queue["switches"]) == 3
     assert len(queue["buttons"]) == 3
 
 
@@ -190,7 +248,7 @@ async def test_lovelace_resource_is_registered_once(
 async def test_disabled_entity_does_not_receive_updates(
     hass: HomeAssistant, entry: MockConfigEntry, caplog: pytest.LogCaptureFixture
 ) -> None:
-    switches = _entity_ids(hass, entry, "switch")
+    switches = _room_switches(hass, entry)
     er.async_get(hass).async_update_entity(
         switches[0], disabled_by=er.RegistryEntryDisabler.USER
     )

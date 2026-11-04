@@ -26,8 +26,15 @@ class VacuumQueueStore:
         return data or {}
 
     async def async_save(
-        self, last_cleaned: dict[str, float], switches_on: list[str]
+        self,
+        last_cleaned: dict[str, float],
+        switches_on: list[str],
+        heavy_mode: bool = False,
     ) -> None:
         await self._store.async_save(
-            {"last_cleaned": last_cleaned, "switches_on": switches_on}
+            {
+                "last_cleaned": last_cleaned,
+                "switches_on": switches_on,
+                "heavy_mode": heavy_mode,
+            }
         )

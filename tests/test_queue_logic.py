@@ -458,6 +458,22 @@ class QueueMutationTests(QueueTestCase):
         self.assertEqual(state.selected_areas, frozenset({"kitchen"}))
         self.assertIsNone(state.in_flight_area)
 
+    def test_command_change_marks_only_active_runs(self) -> None:
+        idle = self.state({"living_room"})
+        self.assertFalse(idle.mark_command_changed())
+        self.assertFalse(idle.resend_pending)
+
+        state, _ = self.started({"living_room", "kitchen"}, current="living_room")
+        self.assertFalse(state.resend_pending)
+        self.assertTrue(state.mark_command_changed())
+        self.assertTrue(state.resend_pending)
+        self.assertIsNone(state.safe_boundary_id)
+        # The room list is untouched; only the command parameters changed.
+        self.assertEqual(
+            state.selected_areas, frozenset({"living_room", "kitchen"})
+        )
+        self.assertEqual(state.issued_areas, ("living_room", "kitchen"))
+
 
 class ActivityTests(QueueTestCase):
     def test_each_home_transition_flushes_and_ends_run(self) -> None:

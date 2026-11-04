@@ -112,6 +112,38 @@ async def test_user_flow_manual_rooms(
     rooms = {room["area_id"]: room for room in result["data"]["rooms"]}
     assert rooms[kitchen]["match_values"] == ["kitchen", "küche"]
     assert rooms[bath]["segment_ids"] == [17, 18]
+    # Heavy profile defaults: two passes, suction left alone.
+    assert rooms[kitchen]["heavy_passes"] == 2
+    assert rooms[kitchen]["heavy_fan_speed"] == ""
+
+
+async def test_user_flow_heavy_profile_is_validated(
+    hass: HomeAssistant, areas: dict[str, str]
+) -> None:
+    kitchen = areas["Kitchen"]
+    result = await _start_user_flow(hass, [kitchen])
+    assert result["step_id"] == "rooms"
+
+    user_input = {
+        f"match_{kitchen}": "kitchen",
+        f"segments_{kitchen}": "16",
+        f"passes_{kitchen}": "0",
+    }
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_passes"}
+
+    user_input[f"passes_{kitchen}"] = "3"
+    user_input[f"fan_{kitchen}"] = " 104 "
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    [room] = result["data"]["rooms"]
+    assert room["heavy_passes"] == 3
+    assert room["heavy_fan_speed"] == "104"
 
 
 async def test_user_flow_requires_rooms_and_rejects_duplicates(

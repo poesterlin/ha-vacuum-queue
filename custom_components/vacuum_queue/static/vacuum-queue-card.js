@@ -12,6 +12,9 @@ const DEFAULT_LABELS = {
   start: "Start vacuum",
   skip: "Skip room",
   return_home: "Return home",
+  heavy_mode: "Heavy mode",
+  heavy_mode_on: "Selected rooms run heavy",
+  heavy_mode_off: "Selected rooms run normal",
   no_current_room: "No current room",
   no_device: "No Vacuum Queue device found",
   multiple_devices: "Set device_id because multiple queues exist",
@@ -211,6 +214,23 @@ class VacuumQueueCard extends HTMLElement {
     );
   }
 
+  _isModeSwitch(entry) {
+    if (
+      entry.domain !== "switch" ||
+      !Boolean(entry.unique_id?.endsWith("_heavy_mode"))
+    ) {
+      return false;
+    }
+    // The attribute is authoritative once HA reports state; before that, the
+    // unique_id keeps the heavy switch out of the room grid.
+    const attributes = this._state(entry)?.attributes;
+    return attributes ? attributes.mode_switch === true : true;
+  }
+
+  _modeSwitch() {
+    return this._entities.find((entry) => this._isModeSwitch(entry));
+  }
+
   async _toggleRoom(entityId, turnOn) {
     await this._hass.callService("switch", turnOn ? "turn_on" : "turn_off", {
       entity_id: entityId,
@@ -240,8 +260,34 @@ class VacuumQueueCard extends HTMLElement {
     const roomName =
       state?.attributes?.room_name || state?.attributes?.friendly_name || entry.entity_id;
     room.append(element("span", "room-name", roomName));
+    const heavyPasses = Number(state?.attributes?.heavy_passes);
+    if (this._heavyOn && heavyPasses > 1) {
+      room.append(element("span", "room-badge", `${heavyPasses}×`));
+    }
     room.addEventListener("click", () => this._toggleRoom(entry.entity_id, !isOn));
     return room;
+  }
+
+  _renderHeavyModeToggle() {
+    const entry = this._modeSwitch();
+    if (!entry) return null;
+    const isOn = this._state(entry)?.state === "on";
+    const labels = this._labels();
+    const row = element("button", `action action-heavy${isOn ? " on" : ""}`);
+    row.type = "button";
+    row.append(this._icon("mdi:weight-lifter"));
+    const text = element("span", "action-text");
+    text.append(element("span", "action-label", labels.heavy_mode));
+    text.append(
+      element(
+        "span",
+        "action-subtitle",
+        isOn ? labels.heavy_mode_on : labels.heavy_mode_off,
+      ),
+    );
+    row.append(text);
+    row.addEventListener("click", () => this._toggleRoom(entry.entity_id, !isOn));
+    return row;
   }
 
   _renderAction(action, icon, label, currentRoom) {
@@ -305,6 +351,8 @@ class VacuumQueueCard extends HTMLElement {
         .action:hover { border-color: color-mix(in srgb, var(--primary-color) 55%, transparent); }
         .action-start { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, white); }
         .action-start .icon { background: transparent; }
+        .action-heavy.on { border-color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 14%, transparent); color: var(--primary-color); }
+        .room-badge { margin-left: auto; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, currentColor 18%, transparent); flex: 0 0 auto; }
        .action .icon { width: 30px; height: 30px; flex: 0 0 30px; --mdc-icon-size: 20px; background: color-mix(in srgb, var(--primary-text-color) 9%, transparent); }
        .action-text { display: grid; gap: 1px; min-width: 0; }
        .action-label { font-size: 13px; font-weight: 700; white-space: nowrap; }
@@ -325,7 +373,7 @@ class VacuumQueueCard extends HTMLElement {
     }
 
     const roomEntries = this._entities
-      .filter((entry) => entry.domain === "switch")
+      .filter((entry) => entry.domain === "switch" && !this._isModeSwitch(entry))
       .sort((left, right) => {
         const leftOrder = this._state(left)?.attributes?.queue_order ?? Number.MAX_SAFE_INTEGER;
         const rightOrder = this._state(right)?.attributes?.queue_order ?? Number.MAX_SAFE_INTEGER;
@@ -333,6 +381,7 @@ class VacuumQueueCard extends HTMLElement {
       });
     const roomsSection = element("section", "section");
     const skipState = this._state(this._button("skip"));
+    this._heavyOn = this._state(this._modeSwitch())?.state === "on";
     roomsSection.append(element("div", "status", this._queueStatus(skipState, roomEntries)));
     const rooms = element("div", "rooms");
     roomEntries.forEach((entry) => rooms.append(this._renderRoom(entry)));
@@ -342,6 +391,8 @@ class VacuumQueueCard extends HTMLElement {
     const currentRoom = skipState?.attributes?.current_room;
     const returnPending = skipState?.attributes?.return_pending === true;
     const actions = element("div", "actions");
+    const heavy = this._renderHeavyModeToggle();
+    if (heavy) actions.append(heavy);
     const start = returnPending
       ? null
       : this._renderAction("start", "mdi:play-circle-outline", labels.start);

@@ -12,14 +12,15 @@
       },
       "rooms": {
         "title": "Map tracker values",
-        "description": "Shown because the mapping could not be fully derived from the vacuum's segment configuration. Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback.",
+        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback. Heavy passes and the optional raw fan speed define what a room does when Heavy mode is on.",
         "data": {}
       }
     },
     "error": {
       "no_rooms": "Select at least one room.",
       "invalid_segments": "Segment IDs must be whole numbers separated by commas.",
-      "already_configured": "This vacuum is already used by another Vacuum Queue."
+      "already_configured": "This vacuum is already used by another Vacuum Queue.",
+      "invalid_passes": "Heavy passes must be a whole number from 1 to 5."
     },
     "abort": {
       "already_configured": "This vacuum is already configured."
@@ -38,14 +39,15 @@
       },
       "rooms": {
         "title": "Map tracker values",
-        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback.",
+        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback. Heavy passes and the optional raw fan speed define what a room does when Heavy mode is on.",
         "data": {}
       }
     },
     "error": {
       "no_rooms": "Select at least one room.",
       "invalid_segments": "Segment IDs must be whole numbers separated by commas.",
-      "already_configured": "This vacuum is already used by another Vacuum Queue."
+      "already_configured": "This vacuum is already used by another Vacuum Queue.",
+      "invalid_passes": "Heavy passes must be a whole number from 1 to 5."
     }
   }
 }

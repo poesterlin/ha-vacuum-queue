@@ -14,18 +14,45 @@ from homeassistant.helpers import selector
 
 from .const import (
     CONF_AREA_ID,
+    CONF_HEAVY_FAN_SPEED,
+    CONF_HEAVY_PASSES,
     CONF_MATCH_VALUES,
     CONF_ROOMS,
     CONF_SEGMENT_IDS,
     CONF_TRACKER_ENTITY,
     CONF_VACUUM_ENTITY,
+    DEFAULT_HEAVY_PASSES,
     DOMAIN,
+    MAX_HEAVY_PASSES,
 )
 from .mapping import DerivedMapping, async_derive_mapping, slugify
 
 _AREA_IDS = "area_ids"
 _MATCH_PREFIX = "match_"
 _SEGMENT_PREFIX = "segments_"
+_PASSES_PREFIX = "passes_"
+_FAN_PREFIX = "fan_"
+
+
+class _RoomInputError(ValueError):
+    """A room form error, carrying the translation key to show."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
+
+
+def _heavy_passes(raw: Any) -> int:
+    """Parse a heavy pass count, falling back to the default when unset."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_HEAVY_PASSES
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        raise _RoomInputError("invalid_passes") from None
+    if not number.is_integer() or not 1 <= int(number) <= MAX_HEAVY_PASSES:
+        raise _RoomInputError("invalid_passes")
+    return int(number)
 
 
 def _default_match_values(
@@ -71,10 +98,18 @@ def _room_schema(
         default_segments = ", ".join(
             str(segment_id) for segment_id in old.get(CONF_SEGMENT_IDS, [])
         )
+        default_fan_speed = str(old.get(CONF_HEAVY_FAN_SPEED) or "")
         schema[vol.Required(f"{_MATCH_PREFIX}{area_id}", default=default_matches)] = str
         schema[
             vol.Optional(f"{_SEGMENT_PREFIX}{area_id}", default=default_segments)
         ] = str
+        schema[
+            vol.Optional(
+                f"{_PASSES_PREFIX}{area_id}",
+                default=str(old.get(CONF_HEAVY_PASSES, DEFAULT_HEAVY_PASSES)),
+            )
+        ] = str
+        schema[vol.Optional(f"{_FAN_PREFIX}{area_id}", default=default_fan_speed)] = str
     return vol.Schema(schema)
 
 
@@ -83,24 +118,40 @@ def _rooms_from_input(
     area_ids: list[str],
     user_input: dict[str, Any],
     derived: DerivedMapping | None = None,
+    existing: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     registry = ar.async_get(hass)
     rooms: list[dict[str, Any]] = []
     for area_id in area_ids:
         area = registry.async_get_area(area_id)
         name = area.name if area else area_id
+        old = (existing or {}).get(area_id, {})
         raw_matches = user_input.get(
             f"{_MATCH_PREFIX}{area_id}",
             ", ".join(_default_match_values(name, derived, area_id)),
         )
         raw_segments = user_input.get(f"{_SEGMENT_PREFIX}{area_id}", "")
-        segment_ids = [int(value) for value in _as_list(raw_segments)]
+        try:
+            segment_ids = [int(value) for value in _as_list(raw_segments)]
+        except ValueError:
+            raise _RoomInputError("invalid_segments") from None
         rooms.append(
             {
                 CONF_AREA_ID: area_id,
                 "name": name,
                 CONF_MATCH_VALUES: _as_list(raw_matches),
                 CONF_SEGMENT_IDS: segment_ids,
+                CONF_HEAVY_PASSES: _heavy_passes(
+                    user_input.get(
+                        f"{_PASSES_PREFIX}{area_id}", old.get(CONF_HEAVY_PASSES)
+                    )
+                ),
+                CONF_HEAVY_FAN_SPEED: str(
+                    user_input.get(
+                        f"{_FAN_PREFIX}{area_id}", old.get(CONF_HEAVY_FAN_SPEED) or ""
+                    )
+                    or ""
+                ).strip(),
             }
         )
     return rooms
@@ -119,6 +170,8 @@ def _rooms_from_derived(
             ),
             CONF_MATCH_VALUES: list(derived.values_by_area.get(area_id, [])),
             CONF_SEGMENT_IDS: [],
+            CONF_HEAVY_PASSES: DEFAULT_HEAVY_PASSES,
+            CONF_HEAVY_FAN_SPEED: "",
         }
         for area_id in area_ids
     ]
@@ -175,13 +228,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 rooms = _rooms_from_input(
                     self.hass, self._area_ids, user_input, self._derived
                 )
-            except ValueError:
+            except _RoomInputError as err:
                 return self.async_show_form(
                     step_id="rooms",
                     data_schema=_room_schema(
                         self.hass, self._area_ids, {}, self._derived
                     ),
-                    errors={"base": "invalid_segments"},
+                    errors={"base": err.key},
                 )
             return self.async_create_entry(
                 title=self._base[CONF_VACUUM_ENTITY],
@@ -265,15 +318,15 @@ class VacuumQueueOptionsFlow(config_entries.OptionsFlowWithReload):
         if user_input is not None:
             try:
                 rooms = _rooms_from_input(
-                    self.hass, self._area_ids, user_input, derived
+                    self.hass, self._area_ids, user_input, derived, existing
                 )
-            except ValueError:
+            except _RoomInputError as err:
                 return self.async_show_form(
                     step_id="rooms",
                     data_schema=_room_schema(
                         self.hass, self._area_ids, existing, derived
                     ),
-                    errors={"base": "invalid_segments"},
+                    errors={"base": err.key},
                 )
             vacuum_entity_id = self._base[CONF_VACUUM_ENTITY]
             if vacuum_entity_id != self.config_entry.unique_id:

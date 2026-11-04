@@ -20,6 +20,13 @@ CONF_ROOMS: Final = "rooms"
 CONF_AREA_ID: Final = "area_id"
 CONF_MATCH_VALUES: Final = "match_values"
 CONF_SEGMENT_IDS: Final = "segment_ids"
+CONF_HEAVY_PASSES: Final = "heavy_passes"
+CONF_HEAVY_FAN_SPEED: Final = "heavy_fan_speed"
+
+# A room without an explicit override still gets a sensible heavy profile:
+# two passes, suction left to the vacuum's current setting.
+DEFAULT_HEAVY_PASSES: Final = 2
+MAX_HEAVY_PASSES: Final = 5
 
 SERVICE_START: Final = "start"
 SERVICE_SKIP: Final = "skip"

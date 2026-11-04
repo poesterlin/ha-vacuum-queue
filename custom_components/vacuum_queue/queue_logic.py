@@ -502,6 +502,19 @@ class QueueState:
             self._resend_pending = True
             self._safe_boundary_id = None
 
+    def mark_command_changed(self) -> bool:
+        """Mark the issued command stale after a non-room change.
+
+        Heavy mode alters the per-room command parameters without altering the
+        room list, so room-list comparisons cannot detect it.  Returns whether
+        an active run now needs a replacement command.
+        """
+        if not self._run_active or not self._selected:
+            return False
+        self._resend_pending = True
+        self._safe_boundary_id = None
+        return True
+
     def request_return(self) -> None:
         """Stop issuing queue commands after a return request succeeds."""
         if not self._run_active and not self._resend_pending:
