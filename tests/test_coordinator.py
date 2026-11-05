@@ -570,6 +570,25 @@ class FallbackTests(CoordinatorTestCase):
         self.assertEqual(self.service_names(coordinator), ["clean_area"])
         self.assertTrue(coordinator.is_room_on("living_room"))
 
+    async def test_map_prefixed_segment_ids_use_the_room_id(self) -> None:
+        configured = rooms()
+        configured[0]["segment_ids"] = ["0_3"]
+        coordinator = self.make_coordinator(
+            selected={"living_room"},
+            current="living_room",
+            room_config=configured,
+        )
+        coordinator.hass.services.fail(
+            "vacuum", "clean_area", HomeAssistantError("unsupported")
+        )
+
+        await coordinator.async_start()
+
+        self.assertEqual(
+            coordinator.hass.services.calls[-1][2]["params"],
+            [{"segments": [3], "repeat": 1}],
+        )
+
     async def test_fallback_deduplicates_segments_in_room_order(self) -> None:
         configured = rooms()
         configured[0]["segment_ids"] = [1, 2]
@@ -750,6 +769,21 @@ class HeavyModeTests(CoordinatorTestCase):
                 {"segments": [16, 17], "repeat": 2},
                 {"segments": [18], "repeat": 3},
             ],
+        )
+
+    async def test_map_prefixed_derived_segments_use_the_room_id(self) -> None:
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen"},
+            current="living_room",
+            room_config=self.heavy_rooms(),
+        )
+        coordinator._derived.area_to_segments["living_room"] = ["0_3"]
+        await coordinator.async_set_heavy_mode(True)
+        await coordinator.async_start()
+
+        self.assertEqual(
+            coordinator.hass.services.calls[-1][2]["params"],
+            [{"segments": [16, 3], "repeat": 2}, {"segments": [17], "repeat": 1}],
         )
 
     async def test_normal_mode_keeps_the_native_area_service(self) -> None:

@@ -63,10 +63,12 @@ params:
 
 `app_segment_clean` accepts only integer `segments` and `repeat`; Roborock
 vacuums reject string IDs and any additional keys such as suction, so heavy mode
-leaves the fan speed at the vacuum's current setting. Heavy rooms therefore need
-segment IDs, from the vacuum's own mapping or the fallback field (the mapping
-page only appears when the vacuum cannot derive it). Toggling Heavy mode during
-a run replaces the remaining command after the usual resend debounce.
+leaves the fan speed at the vacuum's current setting. Segment IDs derived from
+the vacuum may look like `0_3` (map flag + room); only the room ID is sent.
+Heavy rooms therefore need segment IDs, from the vacuum's own mapping or the
+fallback field (the mapping page only appears when the vacuum cannot derive
+it). Toggling Heavy mode during a run replaces the remaining command after the
+usual resend debounce.
 
 ## Tests
 

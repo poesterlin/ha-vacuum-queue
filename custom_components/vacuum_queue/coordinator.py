@@ -40,15 +40,17 @@ Listener = Callable[[], None]
 
 
 def _segment_id(value: Any, area_id: str) -> int:
-    """Return a Roborock segment ID as an int.
+    """Return a Roborock room ID as an int.
 
-    ``app_segment_clean`` rejects string IDs, and ``clean_area`` resolves the
-    same values to ints itself, so normalise here for the fallback command.
+    Current integrations report segment IDs as ``mapFlag_roomId`` (for example
+    ``0_3``); ``app_segment_clean`` takes only the room ID and rejects both the
+    prefixed string and map flags.  Plain numeric IDs keep working.
     """
     text = str(value).strip()
-    if not text.isdigit():
+    room_id = text.rpartition("_")[2]
+    if not room_id.isdigit():
         raise HomeAssistantError(f"Invalid segment ID {text!r} for {area_id}")
-    return int(text)
+    return int(room_id)
 
 
 def _tracked_action(method):
