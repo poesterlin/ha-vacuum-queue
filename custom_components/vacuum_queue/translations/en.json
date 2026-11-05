@@ -12,7 +12,7 @@
       },
       "rooms": {
         "title": "Map tracker values",
-        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback. Heavy passes and the optional raw fan speed define what a room does when Heavy mode is on.",
+        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback.",
         "data": {}
       }
     },
@@ -20,7 +20,7 @@
       "no_rooms": "Select at least one room.",
       "invalid_segments": "Segment IDs must be whole numbers separated by commas.",
       "already_configured": "This vacuum is already used by another Vacuum Queue.",
-      "invalid_passes": "Heavy passes must be a whole number from 1 to 5."
+      "invalid_passes": "Heavy passes must be a whole number from 1 to 3."
     },
     "abort": {
       "already_configured": "This vacuum is already configured."
@@ -39,7 +39,12 @@
       },
       "rooms": {
         "title": "Map tracker values",
-        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback. Heavy passes and the optional raw fan speed define what a room does when Heavy mode is on.",
+        "description": "Enter the raw tracker values that identify each room. Optional segment IDs are only used as a fallback.",
+        "data": {}
+      },
+      "heavy": {
+        "title": "Heavy mode",
+        "description": "Set how many passes each room cleans with when Heavy mode is on. 1 is a normal pass; 2 or 3 run the room that many times.",
         "data": {}
       }
     },
@@ -47,7 +52,7 @@
       "no_rooms": "Select at least one room.",
       "invalid_segments": "Segment IDs must be whole numbers separated by commas.",
       "already_configured": "This vacuum is already used by another Vacuum Queue.",
-      "invalid_passes": "Heavy passes must be a whole number from 1 to 5."
+      "invalid_passes": "Heavy passes must be a whole number from 1 to 3."
     }
   }
 }

@@ -12,7 +12,8 @@ next room.
 2. Select a vacuum, its current-room sensor, and the Home Assistant areas to
    clean. If the vacuum has its own segment mapping, room mapping is derived
    automatically; otherwise enter the tracker state values for each room. Each
-   room also gets a heavy profile: a pass count and an optional raw fan speed.
+   room also gets a heavy profile pass count, editable from the integration's
+   options.
 3. Turn on the room switches and press **Start**.
 
 ## State handling
@@ -45,27 +46,27 @@ room order breaking ties.
 
 ## Heavy mode
 
-Every room has a heavy profile, configured with its tracker values: a pass count
-(1–5, default 2) and an optional raw fan speed. The **Heavy mode** switch on the
-Vacuum Queue device makes every selected room run its heavy profile; off, rooms
-run a single pass and the fan speed is left alone. The switch is persisted, so it
-also survives a restart.
+Every room has a heavy profile, a pass count of 1–3 (default 2), configured on
+the second options page. The **Heavy mode** switch on the Vacuum Queue device
+makes every selected room run its heavy profile; off, rooms run a single pass.
+The switch is persisted, so it also survives a restart.
 
 Normal mode keeps using `vacuum.clean_area`. Heavy mode always dispatches
 `app_segment_clean`, because `clean_area` has no per-room parameters, and sends
-one list entry per run of rooms sharing a profile:
+one list entry per run of rooms sharing a pass count:
 
 ```yaml
 params:
-  - {segments: ["16"], repeat: 2, fan_speed: 104}
-  - {segments: ["17"], repeat: 1}
+  - {segments: [16], repeat: 2}
+  - {segments: [17], repeat: 1}
 ```
 
-That means heavy rooms need segment IDs, from the vacuum's own mapping or the
-fallback field. A numeric fan speed is sent as a number, anything else as text,
-so both Roborock-style and firmware-specific values work; leave it blank to keep
-the current suction. Toggling Heavy mode during a run replaces the remaining
-command after the usual resend debounce.
+`app_segment_clean` accepts only integer `segments` and `repeat`; Roborock
+vacuums reject string IDs and any additional keys such as suction, so heavy mode
+leaves the fan speed at the vacuum's current setting. Heavy rooms therefore need
+segment IDs, from the vacuum's own mapping or the fallback field (the mapping
+page only appears when the vacuum cannot derive it). Toggling Heavy mode during
+a run replaces the remaining command after the usual resend debounce.
 
 ## Tests
 

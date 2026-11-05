@@ -50,9 +50,8 @@ const.CONF_AREA_ID = "area_id"
 const.CONF_MATCH_VALUES = "match_values"
 const.CONF_SEGMENT_IDS = "segment_ids"
 const.CONF_HEAVY_PASSES = "heavy_passes"
-const.CONF_HEAVY_FAN_SPEED = "heavy_fan_speed"
 const.DEFAULT_HEAVY_PASSES = 2
-const.MAX_HEAVY_PASSES = 5
+const.MAX_HEAVY_PASSES = 3
 const.LOGGER = logging.getLogger("vacuum_queue_test")
 const.RESEND_DEBOUNCE_SECONDS = 0.001
 const.VACUUM_RETURN_TO_BASE = "return_to_base"
@@ -553,6 +552,24 @@ class FallbackTests(CoordinatorTestCase):
         self.assertTrue(coordinator.is_room_on("living_room"))
         self.assertTrue(coordinator.is_room_on("kitchen"))
 
+    async def test_non_numeric_segment_fails_closed(self) -> None:
+        configured = rooms()
+        configured[0]["segment_ids"] = ["16a"]
+        coordinator = self.make_coordinator(
+            selected={"living_room"},
+            current="living_room",
+            room_config=configured,
+        )
+        coordinator.hass.services.fail(
+            "vacuum", "clean_area", HomeAssistantError("unsupported")
+        )
+
+        with self.assertRaises(HomeAssistantError):
+            await coordinator.async_start()
+
+        self.assertEqual(self.service_names(coordinator), ["clean_area"])
+        self.assertTrue(coordinator.is_room_on("living_room"))
+
     async def test_fallback_deduplicates_segments_in_room_order(self) -> None:
         configured = rooms()
         configured[0]["segment_ids"] = [1, 2]
@@ -576,7 +593,7 @@ class FallbackTests(CoordinatorTestCase):
             {
                 "entity_id": "vacuum.test",
                 "command": "app_segment_clean",
-                "params": [{"segments": ["1", "2", "3"], "repeat": 1}],
+                "params": [{"segments": [1, 2, 3], "repeat": 1}],
             },
         )
         self.assertEqual(coordinator.assigned_area, "living_room")
@@ -689,7 +706,6 @@ class HeavyModeTests(CoordinatorTestCase):
         configured = rooms()
         configured[0]["segment_ids"] = [16]  # living_room
         configured[0]["heavy_passes"] = 2
-        configured[0]["heavy_fan_speed"] = "104"
         configured[1]["segment_ids"] = [17]  # kitchen
         configured[1]["heavy_passes"] = 1
         configured[2]["segment_ids"] = [18]  # bedroom
@@ -710,9 +726,9 @@ class HeavyModeTests(CoordinatorTestCase):
         self.assertEqual(
             coordinator.hass.services.calls[-1][2]["params"],
             [
-                {"segments": ["16"], "repeat": 2, "fan_speed": 104},
-                {"segments": ["17"], "repeat": 1},
-                {"segments": ["18"], "repeat": 3},
+                {"segments": [16], "repeat": 2},
+                {"segments": [17], "repeat": 1},
+                {"segments": [18], "repeat": 3},
             ],
         )
         self.assertTrue(coordinator.heavy_mode)
@@ -720,7 +736,6 @@ class HeavyModeTests(CoordinatorTestCase):
     async def test_adjacent_equal_profiles_share_one_entry(self) -> None:
         configured = self.heavy_rooms()
         configured[1]["heavy_passes"] = 2
-        configured[1]["heavy_fan_speed"] = "104"
         coordinator = self.make_coordinator(
             selected={"living_room", "kitchen", "bedroom"},
             current="living_room",
@@ -732,8 +747,8 @@ class HeavyModeTests(CoordinatorTestCase):
         self.assertEqual(
             coordinator.hass.services.calls[-1][2]["params"],
             [
-                {"segments": ["16", "17"], "repeat": 2, "fan_speed": 104},
-                {"segments": ["18"], "repeat": 3},
+                {"segments": [16, 17], "repeat": 2},
+                {"segments": [18], "repeat": 3},
             ],
         )
 
@@ -773,8 +788,8 @@ class HeavyModeTests(CoordinatorTestCase):
         self.assertEqual(
             coordinator.hass.services.calls[-1][2]["params"],
             [
-                {"segments": ["16"], "repeat": 2, "fan_speed": 104},
-                {"segments": ["17"], "repeat": 1},
+                {"segments": [16], "repeat": 2},
+                {"segments": [17], "repeat": 1},
             ],
         )
         self.assertFalse(coordinator._state.resend_pending)

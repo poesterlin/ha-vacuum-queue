@@ -142,10 +142,10 @@ async def test_heavy_mode_sends_per_room_segment_command(
     # clean_area cannot carry per-room parameters, so heavy mode skips it.
     assert [c.service for c in vacuum_calls] == ["send_command"]
     params = vacuum_calls[0].data["params"]
-    assert [entry["repeat"] for entry in params] == [2, 2]
-    assert [entry["segments"] for entry in params] == [["16"], ["17"]]
-    assert params[0]["fan_speed"] == 104
-    assert "fan_speed" not in params[1]
+    assert params == [
+        {"segments": [16], "repeat": 2},
+        {"segments": [17], "repeat": 3},
+    ]
 
 
 async def test_service_for_unknown_vacuum_raises(

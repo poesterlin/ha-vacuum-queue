@@ -112,38 +112,9 @@ async def test_user_flow_manual_rooms(
     rooms = {room["area_id"]: room for room in result["data"]["rooms"]}
     assert rooms[kitchen]["match_values"] == ["kitchen", "küche"]
     assert rooms[bath]["segment_ids"] == [17, 18]
-    # Heavy profile defaults: two passes, suction left alone.
+    # Initial setup stores the heavy default and leaves profiles to options.
     assert rooms[kitchen]["heavy_passes"] == 2
-    assert rooms[kitchen]["heavy_fan_speed"] == ""
-
-
-async def test_user_flow_heavy_profile_is_validated(
-    hass: HomeAssistant, areas: dict[str, str]
-) -> None:
-    kitchen = areas["Kitchen"]
-    result = await _start_user_flow(hass, [kitchen])
-    assert result["step_id"] == "rooms"
-
-    user_input = {
-        f"match_{kitchen}": "kitchen",
-        f"segments_{kitchen}": "16",
-        f"passes_{kitchen}": "0",
-    }
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], user_input
-    )
-    assert result["type"] is FlowResultType.FORM
-    assert result["errors"] == {"base": "invalid_passes"}
-
-    user_input[f"passes_{kitchen}"] = "3"
-    user_input[f"fan_{kitchen}"] = " 104 "
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], user_input
-    )
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    [room] = result["data"]["rooms"]
-    assert room["heavy_passes"] == 3
-    assert room["heavy_fan_speed"] == "104"
+    assert "heavy_fan_speed" not in rooms[kitchen]
 
 
 async def test_user_flow_requires_rooms_and_rejects_duplicates(
@@ -200,6 +171,11 @@ async def test_options_flow_vacuum_change_updates_unique_id(
             "area_ids": [kitchen],
         },
     )
+    # Heavy mode is always the second page, even before the mapping form.
+    assert result["step_id"] == "heavy"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {}
+    )
     assert result["step_id"] == "rooms"
     # Existing match values are kept as defaults.
     defaults = {
@@ -213,3 +189,131 @@ async def test_options_flow_vacuum_change_updates_unique_id(
     assert entry.unique_id == "vacuum.new"
     assert entry.title == "vacuum.new"
     assert entry.options["vacuum_entity_id"] == "vacuum.new"
+
+
+def _stack_entry(rooms: list[dict[str, Any]]) -> MockConfigEntry:
+    return MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=VACUUM,
+        title=VACUUM,
+        data={
+            "vacuum_entity_id": VACUUM,
+            "tracker_entity_id": TRACKER,
+            "rooms": rooms,
+        },
+    )
+
+
+async def test_options_flow_second_page_is_heavy_only(
+    hass: HomeAssistant, areas: dict[str, str]
+) -> None:
+    kitchen, bath = areas["Kitchen"], areas["Küche Bad"]
+    # A vacuum with its own area mapping needs no manual room fields.
+    _register_vacuum(
+        hass,
+        {kitchen: ["16"], bath: ["17"]},
+        [
+            {"id": "16", "name": "Kitchen"},
+            {"id": "17", "name": "Küche Bad"},
+        ],
+    )
+    entry = _stack_entry(
+        [
+            {
+                "area_id": kitchen,
+                "name": "Kitchen",
+                "match_values": ["kitchen"],
+                "segment_ids": [],
+                "heavy_passes": 3,
+            },
+            {
+                "area_id": bath,
+                "name": "Küche Bad",
+                "match_values": ["bath"],
+                "segment_ids": [],
+                "heavy_passes": 2,
+            },
+        ]
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["step_id"] == "init"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            "vacuum_entity_id": VACUUM,
+            "tracker_entity_id": TRACKER,
+            "area_ids": [kitchen, bath],
+        },
+    )
+    assert result["step_id"] == "heavy"
+    schema = result["data_schema"].schema
+    assert {str(key) for key in schema} == {"Kitchen", "Küche Bad"}
+    defaults = {str(key): key.default() for key in schema}
+    assert defaults["Kitchen"] == "3"
+    assert defaults["Küche Bad"] == "2"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"Kitchen": "0"}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "heavy"
+    assert result["errors"] == {"base": "invalid_passes"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {"Kitchen": "3", "Küche Bad": "1"},
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    profiles = {
+        room["area_id"]: room["heavy_passes"]
+        for room in entry.options["rooms"]
+    }
+    assert profiles == {kitchen: 3, bath: 1}
+    # Mapping fields never appeared, and the derived segments are still used.
+    assert all(room["segment_ids"] == [] for room in entry.options["rooms"])
+
+
+async def test_options_flow_maps_after_heavy_when_needed(
+    hass: HomeAssistant, areas: dict[str, str]
+) -> None:
+    kitchen = areas["Kitchen"]
+    entry = _stack_entry(
+        [
+            {
+                "area_id": kitchen,
+                "name": "Kitchen",
+                "match_values": [],
+                "segment_ids": [],
+                "heavy_passes": 2,
+            }
+        ]
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            "vacuum_entity_id": VACUUM,
+            "tracker_entity_id": TRACKER,
+            "area_ids": [kitchen],
+        },
+    )
+    assert result["step_id"] == "heavy"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"Kitchen": "3"}
+    )
+    assert result["step_id"] == "rooms"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            f"match_{kitchen}": "kitchen",
+            f"segments_{kitchen}": "16, 18",
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    [room] = entry.options["rooms"]
+    assert room["heavy_passes"] == 3
+    assert room["segment_ids"] == [16, 18]

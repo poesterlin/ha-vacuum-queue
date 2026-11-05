@@ -62,12 +62,10 @@ class VacuumQueueRoomSwitch(SwitchEntity):
     @property
     def extra_state_attributes(self) -> dict[str, object]:
         """Expose configuration order and room name to dashboards."""
-        passes, fan_speed = self._coordinator.room_heavy_profile(self._area_id)
         return {
             "queue_order": self._order,
             "room_name": self._coordinator.room_name(self._area_id),
-            "heavy_passes": passes,
-            "heavy_fan_speed": fan_speed,
+            "heavy_passes": self._coordinator.room_heavy_passes(self._area_id),
         }
 
     async def async_turn_on(self, **kwargs: object) -> None:

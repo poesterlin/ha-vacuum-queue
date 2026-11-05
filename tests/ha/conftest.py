@@ -59,15 +59,13 @@ def room_config(areas: dict[str, str]) -> list[dict[str, Any]]:
             "match_values": ["kitchen"],
             "segment_ids": [16],
             "heavy_passes": 2,
-            "heavy_fan_speed": "104",
         },
         {
             "area_id": areas["Küche Bad"],
             "name": "Küche Bad",
             "match_values": ["bath"],
             "segment_ids": [17],
-            "heavy_passes": 2,
-            "heavy_fan_speed": "",
+            "heavy_passes": 3,
         },
     ]
 
