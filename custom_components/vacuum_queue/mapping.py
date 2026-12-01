@@ -86,3 +86,25 @@ def async_derive_mapping(
         if segment_id not in room_segments:
             room_segments.append(segment_id)
     return mapping
+
+
+# Roborock's diagnostic "Cleaning" binary sensor (``in_cleaning``) stays on
+# while a started task is unfinished, including mop-wash, bin-empty and
+# recharge trips to the dock, and turns off when the task is complete.
+_TASK_SENSOR_KEY = "in_cleaning"
+
+
+def find_task_sensor(hass: HomeAssistant, vacuum_entity_id: str) -> str | None:
+    """Return the vacuum device's "task in progress" binary sensor, if any."""
+    registry = er.async_get(hass)
+    vacuum = registry.async_get(vacuum_entity_id)
+    if vacuum is None or vacuum.device_id is None:
+        return None
+    for entry in er.async_entries_for_device(registry, vacuum.device_id):
+        if entry.domain != "binary_sensor" or entry.disabled_by is not None:
+            continue
+        if entry.translation_key == _TASK_SENSOR_KEY or str(
+            entry.unique_id
+        ).startswith(f"{_TASK_SENSOR_KEY}_"):
+            return entry.entity_id
+    return None

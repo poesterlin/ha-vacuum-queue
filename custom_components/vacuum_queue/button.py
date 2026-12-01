@@ -71,6 +71,7 @@ class VacuumQueueActionButton(ButtonEntity):
             "can_skip": self._coordinator.can_skip,
             "queue_active": self._coordinator.is_active,
             "return_pending": self._coordinator.is_return_pending,
+            **self._coordinator.debug_attributes,
         }
 
     @callback

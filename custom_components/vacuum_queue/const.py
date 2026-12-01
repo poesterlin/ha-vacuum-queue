@@ -38,4 +38,8 @@ FLUSH_ACTIVITIES: Final[frozenset[str]] = HOME_ACTIVITIES
 # Debounce window before a resend of the remaining queue is issued (ADR-0007).
 RESEND_DEBOUNCE_SECONDS: Final = 2.0
 
+# A vacuum at the dock mid-run (mop wash, recharge) keeps its queue.  Without a
+# task sensor to say the run is over, it ends after this long at the dock.
+DOCK_TRIP_GRACE_SECONDS: Final = 15 * 60
+
 STORE_VERSION: Final = 1

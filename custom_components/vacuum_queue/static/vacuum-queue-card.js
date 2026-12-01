@@ -8,6 +8,38 @@ const DISCOVERY_RETRY_MS = 30000;
 
 const ACTION_ORDER = ["heavy", "start", "skip", "return_home"];
 
+// Debug logging: set `debug: true` in the card config, or run
+// `localStorage.setItem("vacuum-queue-card-debug", "1")` in the browser
+// console and reload. Errors from service calls are always logged.
+const DEBUG_STORAGE_KEY = "vacuum-queue-card-debug";
+const LOG_PREFIX = "[vacuum-queue-card]";
+
+// Attributes worth tracing; everything else changes too often or is static.
+const TRACED_ATTRIBUTES = [
+  "queue_active",
+  "return_pending",
+  "can_skip",
+  "current_area",
+  "observed_area",
+  "assigned_area",
+  "queued_areas",
+  "issued_areas",
+  "vacuum_activity",
+  "resend_pending",
+  "heavy_mode",
+  "heavy_passes",
+  "dock_trip",
+  "task_sensor",
+];
+
+function storageDebugFlag() {
+  try {
+    return window.localStorage?.getItem(DEBUG_STORAGE_KEY) === "1";
+  } catch (error) {
+    return false;
+  }
+}
+
 const DEFAULT_LABELS = {
   rooms: "Rooms",
   actions: "Actions",
@@ -22,6 +54,7 @@ const DEFAULT_LABELS = {
   multiple_devices: "Set device_id because multiple queues exist",
   loading: "Loading Vacuum Queue...",
   queue_running: "Queue is running",
+  dock_trip: "At the dock mid-run, queue kept",
   cleaning: "Cleaning {room}",
   queued_one: "1 room queued",
   queued_many: "{count} rooms queued",
@@ -68,6 +101,9 @@ class VacuumQueueCard extends HTMLElement {
       throw new Error("Vacuum Queue card requires a valid configuration");
     }
     this._config = config;
+    this._debug = config.debug === true || storageDebugFlag();
+    this._traced = new Map();
+    this._log("setConfig", config);
     this._deviceId = null;
     this._entities = [];
     this._discoveryKey = null;
@@ -80,9 +116,50 @@ class VacuumQueueCard extends HTMLElement {
   }
 
   set hass(hass) {
+    if (!this._hass) this._log("first hass object received");
     this._hass = hass;
     this._discoverEntities();
+    this._traceStates();
     this._render();
+  }
+
+  _log(...args) {
+    if (this._debug) console.log(LOG_PREFIX, ...args);
+  }
+
+  // Log each queue entity's state/attribute transitions once, with the HA
+  // context, so it is visible who (user, automation, integration) changed it.
+  _traceStates() {
+    if (!this._debug || !this._hass || !this._entities?.length) return;
+    for (const entry of this._entities) {
+      const state = this._state(entry);
+      const traced = state
+        ? {
+            state: state.state,
+            ...Object.fromEntries(
+              TRACED_ATTRIBUTES.filter((key) => key in state.attributes).map(
+                (key) => [key, state.attributes[key]],
+              ),
+            ),
+          }
+        : { state: "<missing from hass.states>" };
+      const signature = JSON.stringify(traced);
+      const previous = this._traced.get(entry.entity_id);
+      if (previous === signature) continue;
+      this._traced.set(entry.entity_id, signature);
+      this._log(
+        previous === undefined ? "initial" : "changed",
+        entry.entity_id,
+        traced,
+        state
+          ? {
+              last_changed: state.last_changed,
+              last_updated: state.last_updated,
+              context: state.context,
+            }
+          : {},
+      );
+    }
   }
 
   getCardSize() {
@@ -117,15 +194,18 @@ class VacuumQueueCard extends HTMLElement {
     this._discoveryKey = requestedDevice;
     this._discoveryDone = false;
     this._discovering = true;
+    this._log("discovering entities", { device: requestedDevice });
 
     try {
       let queues;
       try {
         queues = await this._callWebSocket({ type: "vacuum_queue/list" });
       } catch (error) {
+        this._log("vacuum_queue/list failed, falling back to registries", error);
         queues = undefined;
       }
       if (Array.isArray(queues)) {
+        this._log("vacuum_queue/list returned", queues);
         this._applyQueues(queues);
         return;
       }
@@ -172,6 +252,7 @@ class VacuumQueueCard extends HTMLElement {
         .sort((left, right) => left.entity_id.localeCompare(right.entity_id));
       this._finishDiscovery();
     } catch (error) {
+      console.error(LOG_PREFIX, "entity discovery failed", error);
       this._setError(error.message || "Unable to discover Vacuum Queue entities");
     } finally {
       this._discovering = false;
@@ -211,6 +292,12 @@ class VacuumQueueCard extends HTMLElement {
   }
 
   _finishDiscovery() {
+    this._log(
+      "discovery finished",
+      { device: this._deviceId },
+      this._entities.map((entry) => entry.entity_id),
+    );
+    this._traced = new Map();
     this._discoveryDone = true;
     if (!this._entities.length) {
       this._retryAt = Date.now() + DISCOVERY_RETRY_MS;
@@ -222,6 +309,7 @@ class VacuumQueueCard extends HTMLElement {
   }
 
   _setError(message) {
+    this._log("discovery error", message);
     this._error = message;
     this._retryAt = Date.now() + DISCOVERY_RETRY_MS;
     this._entities = [];
@@ -262,18 +350,29 @@ class VacuumQueueCard extends HTMLElement {
     return this._entities.find((entry) => this._isModeSwitch(entry));
   }
 
+  async _callService(domain, service, entityId) {
+    this._log("calling", `${domain}.${service}`, entityId);
+    try {
+      await this._hass.callService(domain, service, { entity_id: entityId });
+      this._log("done", `${domain}.${service}`, entityId);
+    } catch (error) {
+      // Without this, a failed action is an unhandled rejection and the
+      // card gives no hint why nothing happened.
+      console.error(LOG_PREFIX, `${domain}.${service} failed`, entityId, error);
+    }
+  }
+
   async _toggleRoom(entityId, turnOn) {
-    await this._hass.callService("switch", turnOn ? "turn_on" : "turn_off", {
-      entity_id: entityId,
-    });
+    await this._callService("switch", turnOn ? "turn_on" : "turn_off", entityId);
   }
 
   async _press(action) {
     const button = this._button(action);
-    if (!button) return;
-    await this._hass.callService("button", "press", {
-      entity_id: button.entity_id,
-    });
+    if (!button) {
+      console.error(LOG_PREFIX, `no ${action} button entity`, this._entities);
+      return;
+    }
+    await this._callService("button", "press", button.entity_id);
   }
 
   _icon(iconName, className = "icon") {
@@ -434,6 +533,9 @@ class VacuumQueueCard extends HTMLElement {
     if (skipState?.attributes?.return_pending) {
       return labels.return_home;
     }
+    if (skipState?.attributes?.queue_active && skipState.attributes.dock_trip) {
+      return labels.dock_trip;
+    }
     if (skipState?.attributes?.queue_active) {
       const currentRoom = skipState.attributes.current_room;
       return currentRoom
@@ -564,6 +666,11 @@ class VacuumQueueCard extends HTMLElement {
     // the house. Rebuilding identical DOM on each one drops :hover for a
     // frame, so skip unchanged renders and patch the rest in place.
     if (this._mode === "card" && key === this._renderKey) return;
+    this._log("render", {
+      status: model.status,
+      on: model.rooms.filter((room) => room.on).map((room) => room.entityId),
+      actions: model.actions.map((action) => action.key),
+    });
     this._mode = "card";
     this._renderKey = key;
     this._message.hidden = true;

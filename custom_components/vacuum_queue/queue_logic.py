@@ -7,6 +7,7 @@ the scheduling and completion rules deterministic and unit-testable.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from dataclasses import dataclass
@@ -19,6 +20,14 @@ HOME_ACTIVITIES = frozenset(
 )
 
 _TRACKER_EMPTY_STATES = frozenset({"unknown", "unavailable"})
+
+# Activities that only mean "no telemetry", never a real transition.
+_UNKNOWN_ACTIVITIES = frozenset({None, "unknown", "unavailable"})
+
+# Stdlib logging only, so this module stays importable without Home Assistant.
+# Under HA the name is ``custom_components.vacuum_queue.queue_logic``, which the
+# integration's "Enable debug logging" toggle covers.
+_LOGGER = logging.getLogger(__name__)
 
 
 def normalize_activity(value: str | None) -> str | None:
@@ -88,6 +97,7 @@ class QueueState:
         self._issued_areas: tuple[str, ...] = ()
         self._run_active = False
         self._return_requested = False
+        self._dock_trip = False
         self._resend_pending = False
         self._safe_boundary_id: int | None = None
         self._dispatch_generation = 0
@@ -170,6 +180,17 @@ class QueueState:
         return self._return_requested
 
     @property
+    def is_dock_trip(self) -> bool:
+        """Whether an active run is at the dock without having been sent home.
+
+        Mop-washing, bin-emptying and recharge breaks report ``returning`` and
+        ``docked`` like a finished run.  They keep the run and its rooms; the
+        coordinator ends it with :meth:`finish_dock_trip` once the vacuum shows
+        the task is over.
+        """
+        return self._dock_trip
+
+    @property
     def safe_boundary_id(self) -> int | None:
         """Return the latest confirmed room-boundary token, if any."""
         return self._safe_boundary_id
@@ -194,6 +215,41 @@ class QueueState:
         if self._observed_area in self._selected:
             return self._observed_area
         return None
+
+    def skip_blocked_reason(self) -> str | None:
+        """Explain why :attr:`skip_candidate` is ``None`` (for logs)."""
+        if self.skip_candidate is not None:
+            return None
+        if not self._run_active:
+            return "no active run (press Start first, or the run already ended)"
+        if self._in_flight_area is None and self._observed_area is None:
+            return "no dispatched room and the tracker reports no mapped room"
+        return (
+            f"neither the dispatched room {self._in_flight_area!r} nor the "
+            f"observed room {self._observed_area!r} is still selected "
+            f"(selected={sorted(self._selected)})"
+        )
+
+    def debug_snapshot(self) -> dict[str, object]:
+        """Return the full internal state, for debug logging only."""
+        return {
+            "active": self._run_active,
+            "return_requested": self._return_requested,
+            "dock_trip": self._dock_trip,
+            "activity": self._activity,
+            "observed": self._observed_area,
+            "mapped": self._mapped_area,
+            "in_flight": self._in_flight_area,
+            "selected": sorted(self._selected),
+            "completed": sorted(self._completed),
+            "issued": list(self._issued_areas),
+            "remaining": self.remaining_areas(preserve_in_flight=True),
+            "skip_candidate": self.skip_candidate,
+            "resend_pending": self._resend_pending,
+            "boundary": self._safe_boundary_id,
+            "revision": self._revision,
+            "generation": self._dispatch_generation,
+        }
 
     def remaining_areas(self, *, preserve_in_flight: bool = False) -> list[str]:
         """Return selected, incomplete rooms in queue order.
@@ -233,6 +289,7 @@ class QueueState:
         # predecessor retained across a previous run or telemetry gap.
         self._mapped_area = self._observed_area
         self._return_requested = False
+        self._dock_trip = False
         self._resend_pending = False
         self._safe_boundary_id = None
         self._dispatch_generation += 1
@@ -261,6 +318,15 @@ class QueueState:
             or not self._run_active
             or not request.areas
         ):
+            _LOGGER.debug(
+                "Not recording accepted %s command %s: generation %s (current "
+                "%s), run active=%s; a newer plan or run end superseded it",
+                request.reason,
+                list(request.areas),
+                request.generation,
+                self._dispatch_generation,
+                self._run_active,
+            )
             return
 
         self._issued_areas = tuple(request.areas)
@@ -289,9 +355,17 @@ class QueueState:
     def dispatch_failed(self, request: DispatchRequest) -> None:
         """Recover state after a failed command without claiming a dispatch."""
         if request.generation != self._dispatch_generation:
+            _LOGGER.debug(
+                "Ignoring failure of superseded %s command (generation %s, "
+                "current %s)",
+                request.reason,
+                request.generation,
+                self._dispatch_generation,
+            )
             return
         self._safe_boundary_id = None
         if request.reason == "start":
+            _LOGGER.debug("Start command failed; the run is not active")
             self._run_active = False
             self._return_requested = False
             self._issued_areas = ()
@@ -317,6 +391,7 @@ class QueueState:
             return True
 
         if self.skip_candidate == area_id:
+            _LOGGER.debug("Refusing to deselect in-flight room %r", area_id)
             raise RuntimeError("the in-flight room must be skipped explicitly")
 
         changed = area_id in self._selected
@@ -341,6 +416,12 @@ class QueueState:
         """Explicitly remove one known assignment and plan its replacement."""
         target = area_id or self.skip_candidate
         if target is None or target != self.skip_candidate:
+            _LOGGER.debug(
+                "Skip of %r rejected: skip candidate is %r (%s)",
+                target,
+                self.skip_candidate,
+                self.skip_blocked_reason() or "a different room is current",
+            )
             return None
 
         self._selected.discard(target)
@@ -372,6 +453,15 @@ class QueueState:
             self._safe_boundary_id = None
             return TrackerChange(old_mapped_area, None)
 
+        if self._run_active and self._dock_trip:
+            # The way to and from the dock crosses rooms that were not
+            # cleaned (or not finished); none of it is queue progress.
+            _LOGGER.debug(
+                "Tracker reports %r during a dock trip; not treated as progress",
+                new_area,
+            )
+            return TrackerChange(old_mapped_area, new_area)
+
         self._mapped_area = new_area
         completed_area: str | None = None
         if not self._run_active:
@@ -395,6 +485,21 @@ class QueueState:
                 completed_at=(
                     completed_at if completed_at is not None else time.time()
                 ),
+            )
+            _LOGGER.debug(
+                "Tracker %r -> %r left assigned room %r: %s",
+                old_mapped_area,
+                new_area,
+                assigned_area,
+                "completed"
+                if completed_area
+                else "not completed (no longer selected or not in flight)",
+            )
+        elif assigned_area is None and old_mapped_area != new_area:
+            _LOGGER.debug(
+                "Tracker %r -> %r with no dispatched room; nothing completes",
+                old_mapped_area,
+                new_area,
             )
 
         if new_area in self._issued_areas and new_area in self._selected:
@@ -490,11 +595,66 @@ class QueueState:
             # A return that ends in idle/paused/error (or is overridden by a
             # manual start) never reaches home; don't block Start forever.
             # Telemetry loss is not evidence that the return was abandoned.
-            if new_activity not in (None, "unknown", "unavailable"):
+            if new_activity not in _UNKNOWN_ACTIVITIES:
                 self._return_requested = False
+                if self._dock_trip:
+                    self._end_dock_trip(resumed=new_activity == "cleaning")
+            return False
+        if self._run_active and not self._return_requested:
+            # Not sent home by the queue: a mid-run trip to wash the mop,
+            # empty the bin or recharge.  The vacuum resumes its own command.
+            if not self._dock_trip:
+                _LOGGER.debug(
+                    "Activity %r -> %r during an active run without a return "
+                    "request: dock trip, keeping rooms %s",
+                    old_activity,
+                    new_activity,
+                    sorted(self._selected),
+                )
+                self._dock_trip = True
+                self._safe_boundary_id = None
+            return False
+        if (
+            not self._run_active
+            and not self._return_requested
+            and old_activity in _UNKNOWN_ACTIVITIES
+        ):
+            # Telemetry recovering (HA restart, vacuum reconnect) to a home
+            # activity is not an arrival; keep the armed rooms.
+            _LOGGER.debug(
+                "Activity %r -> %r is telemetry recovery, not an arrival; "
+                "keeping armed rooms %s",
+                old_activity,
+                new_activity,
+                sorted(self._selected),
+            )
             return False
         self.arrive_home()
         return True
+
+    def finish_dock_trip(self) -> bool:
+        """End a run whose dock trip turned out to be the end of the task."""
+        if not self._dock_trip:
+            return False
+        self.arrive_home()
+        return True
+
+    def _end_dock_trip(self, *, resumed: bool) -> None:
+        self._dock_trip = False
+        # Re-anchor completion: only a tracker report of the in-flight room
+        # is trusted as the starting point after the trip.
+        if self._observed_area is not None and (
+            self._observed_area == self._in_flight_area
+        ):
+            self._mapped_area = self._observed_area
+        else:
+            self._mapped_area = None
+        _LOGGER.debug(
+            "Dock trip over (%s, activity %r); re-anchored at %r",
+            "resumed cleaning" if resumed else "stopped away from the dock",
+            self._activity,
+            self._mapped_area,
+        )
 
     def mark_retry_required(self) -> None:
         """Mark the current operation as failed but retryable."""
@@ -522,6 +682,7 @@ class QueueState:
         self._revision += 1
         self._run_active = False
         self._return_requested = True
+        self._dock_trip = False
         self._resend_pending = False
         self._safe_boundary_id = None
         self._dispatch_generation += 1
@@ -534,6 +695,7 @@ class QueueState:
         self._revision += 1
         self._run_active = False
         self._return_requested = True
+        self._dock_trip = False
         self._resend_pending = False
         self._safe_boundary_id = None
         self._dispatch_generation += 1
@@ -543,6 +705,14 @@ class QueueState:
 
     def arrive_home(self) -> None:
         """Flush room intent when a home activity is observed."""
+        _LOGGER.debug(
+            "Home activity %r: flushing run (active=%s, return requested=%s) "
+            "and clearing armed rooms %s",
+            self._activity,
+            self._run_active,
+            self._return_requested,
+            sorted(self._selected),
+        )
         self._revision += 1
         self._dispatch_generation += 1
         self._safe_boundary_id = None
@@ -554,6 +724,7 @@ class QueueState:
         self._in_flight_area = None
         self._run_active = False
         self._return_requested = False
+        self._dock_trip = False
         self._resend_pending = False
 
     def _complete_room(self, area_id: str, *, completed_at: float) -> str | None:

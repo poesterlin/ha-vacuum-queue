@@ -20,12 +20,13 @@ from .const import (
     CONF_MATCH_VALUES,
     CONF_SEGMENT_IDS,
     DEFAULT_HEAVY_PASSES,
+    DOCK_TRIP_GRACE_SECONDS,
     LOGGER,
     MAX_HEAVY_PASSES,
     RESEND_DEBOUNCE_SECONDS,
     VACUUM_RETURN_TO_BASE,
 )
-from .mapping import DerivedMapping, async_derive_mapping
+from .mapping import DerivedMapping, async_derive_mapping, find_task_sensor
 from .queue_logic import (
     HOME_ACTIVITIES,
     DispatchRequest,
@@ -37,6 +38,30 @@ from .queue_logic import (
 from .store import VacuumQueueStore
 
 Listener = Callable[[], None]
+
+
+class _LazyState:
+    """Format the queue snapshot only when a debug record is emitted."""
+
+    __slots__ = ("_coordinator",)
+
+    def __init__(self, coordinator: VacuumQueueCoordinator) -> None:
+        self._coordinator = coordinator
+
+    def __str__(self) -> str:
+        coordinator = self._coordinator
+        snapshot = coordinator._state.debug_snapshot()
+        snapshot["heavy"] = coordinator._heavy_mode
+        snapshot["resend_task"] = bool(
+            coordinator._resend_task and not coordinator._resend_task.done()
+        )
+        snapshot["resend_failures"] = coordinator._resend_failures
+        snapshot["task_sensor"] = (
+            f"{coordinator._task_sensor}={coordinator._task_sensor_state()!r}"
+            if coordinator._task_sensor
+            else None
+        )
+        return " ".join(f"{key}={value!r}" for key, value in snapshot.items())
 
 
 def _segment_id(value: Any, area_id: str) -> int:
@@ -119,6 +144,9 @@ class VacuumQueueCoordinator:
         self._resend_task: asyncio.Task[None] | None = None
         self._resend_boundary_id: int | None = None
         self._resend_failures = 0
+        self._task_sensor: str | None = None
+        self._task_sensor_unsub: Callable[[], None] | None = None
+        self._dock_timer: asyncio.Task[None] | None = None
 
     async def async_initialize(self) -> None:
         """Restore persisted queue state and begin observing HA state."""
@@ -137,8 +165,31 @@ class VacuumQueueCoordinator:
             last_cleaned = {}
         self._state.restore(selected, last_cleaned)
         self._heavy_mode = data.get("heavy_mode") is True
+        LOGGER.debug(
+            "[%s] Restored store: switches_on=%s heavy_mode=%r last_cleaned=%s "
+            "-> selected=%s",
+            self.vacuum_entity_id,
+            selected,
+            data.get("heavy_mode"),
+            dict(last_cleaned),
+            sorted(self._state.selected_areas),
+        )
 
         self._rebuild_derived()
+        self._refresh_task_sensor()
+        LOGGER.debug(
+            "[%s] Rooms: %s; configured tracker values %s",
+            self.vacuum_entity_id,
+            {
+                area_id: {
+                    "segment_ids": room.get(CONF_SEGMENT_IDS),
+                    "heavy_passes_raw": room.get(CONF_HEAVY_PASSES),
+                    "heavy_passes": self.room_heavy_passes(area_id),
+                }
+                for area_id, room in self._rooms_by_area.items()
+            },
+            self._match_to_area,
+        )
         tracker_state = self.hass.states.get(self.tracker_entity_id)
         self._apply_tracker_state(
             tracker_state.state if tracker_state else None,
@@ -147,6 +198,14 @@ class VacuumQueueCoordinator:
         vacuum_state = self.hass.states.get(self.vacuum_entity_id)
         if vacuum_state:
             self._state.initialize_activity(vacuum_state.state)
+        LOGGER.debug(
+            "[%s] Initialized: tracker %s=%r vacuum=%r; %s",
+            self.vacuum_entity_id,
+            self.tracker_entity_id,
+            tracker_state.state if tracker_state else None,
+            vacuum_state.state if vacuum_state else None,
+            self._dbg,
+        )
 
         self._unsubscribers.extend(
             (
@@ -176,10 +235,14 @@ class VacuumQueueCoordinator:
         """Stop listeners, drain work, and finish the last persistence write."""
         if self._unloading:
             return
+        LOGGER.debug("[%s] Unloading; %s", self.vacuum_entity_id, self._dbg)
         self._unloading = True
         for unsubscribe in self._unsubscribers:
             unsubscribe()
         self._unsubscribers.clear()
+        if self._task_sensor_unsub:
+            self._task_sensor_unsub()
+            self._task_sensor_unsub = None
         await self._async_cancel_resend()
         current_task = asyncio.current_task()
         pending_tasks = self._action_tasks | self._background_tasks
@@ -195,6 +258,11 @@ class VacuumQueueCoordinator:
             if save_tasks:
                 await asyncio.gather(*save_tasks, return_exceptions=True)
             await self._async_save_now()
+
+    @property
+    def _dbg(self) -> _LazyState:
+        """Lazy state snapshot for ``LOGGER.debug(..., self._dbg)``."""
+        return _LazyState(self)
 
     @property
     def room_ids(self) -> tuple[str, ...]:
@@ -227,6 +295,24 @@ class VacuumQueueCoordinator:
     def assigned_area(self) -> str | None:
         """Return the room the coordinator believes it dispatched."""
         return self._state.in_flight_area
+
+    @property
+    def debug_attributes(self) -> dict[str, object]:
+        """Queue internals exposed on the Skip button for troubleshooting."""
+        return {
+            "queued_areas": self._state.remaining_areas(preserve_in_flight=True),
+            "issued_areas": list(self._state.issued_areas),
+            "vacuum_activity": self._state.activity,
+            "resend_pending": self._state.resend_pending,
+            "heavy_mode": self._heavy_mode,
+            "dock_trip": self._state.is_dock_trip,
+            "task_sensor": self._task_sensor,
+        }
+
+    @property
+    def is_dock_trip(self) -> bool:
+        """Whether the vacuum is at the dock mid-run (mop wash, recharge)."""
+        return self._state.is_dock_trip
 
     @property
     def can_skip(self) -> bool:
@@ -287,23 +373,51 @@ class VacuumQueueCoordinator:
     @_tracked_action
     async def async_start(self) -> None:
         """Start a fresh run, prioritizing the vacuum's current room."""
+        LOGGER.debug("[%s] Start requested; %s", self.vacuum_entity_id, self._dbg)
         if self._unloading:
             return
         async with self._operation_lock:
-            if self._unloading or self._state.is_return_requested:
+            if self._unloading:
                 return
-            if self._state.is_active:
+            if self._state.is_return_requested:
+                LOGGER.debug(
+                    "[%s] Start ignored: a return home is pending until the "
+                    "vacuum reports a home or other stopped activity",
+                    self.vacuum_entity_id,
+                )
+                return
+            fresh_after_dock = (
+                self._state.is_dock_trip and self._task_in_progress() is not True
+            )
+            if fresh_after_dock:
+                LOGGER.debug(
+                    "[%s] Start during a dock trip whose task is not known to "
+                    "be running: starting a fresh run",
+                    self.vacuum_entity_id,
+                )
+                self._cancel_dock_timer()
+            elif self._state.is_active:
                 # A repeated Start never interrupts a tracked in-flight room.
                 # With no assignment it can retry a failed replacement or a
                 # return-to-base request that has no rooms left.
                 if self._state.selected_areas and self._state.in_flight_area:
+                    LOGGER.debug(
+                        "[%s] Start ignored: run already active with %r in "
+                        "flight",
+                        self.vacuum_entity_id,
+                        self._state.in_flight_area,
+                    )
                     return
             await self._async_cancel_resend()
-            if self._state.is_active:
+            if self._state.is_active and not fresh_after_dock:
                 request = self._state.prepare_dispatch("start_retry")
             else:
                 request = self._state.start()
             if not request.areas and not self._state.is_active:
+                LOGGER.debug(
+                    "[%s] Start did nothing: no rooms are armed",
+                    self.vacuum_entity_id,
+                )
                 self._schedule_save()
                 self._notify()
                 return
@@ -316,19 +430,45 @@ class VacuumQueueCoordinator:
     @_tracked_action
     async def async_skip(self) -> None:
         """Skip the dispatched current room and continue with the queue."""
-        if self._unloading or self._state.skip_candidate is None:
+        LOGGER.debug("[%s] Skip requested; %s", self.vacuum_entity_id, self._dbg)
+        if self._unloading:
+            return
+        if self._state.skip_candidate is None:
+            LOGGER.debug(
+                "[%s] Skip ignored: %s",
+                self.vacuum_entity_id,
+                self._state.skip_blocked_reason(),
+            )
             return
         async with self._operation_lock:
             if self._unloading:
                 return
             target = self._state.skip_candidate
             if target is None:
+                LOGGER.debug(
+                    "[%s] Skip ignored after waiting for the queue lock: %s",
+                    self.vacuum_entity_id,
+                    self._state.skip_blocked_reason(),
+                )
                 return
+            LOGGER.debug(
+                "[%s] Skipping %r: pausing the vacuum first",
+                self.vacuum_entity_id,
+                target,
+            )
             await self._pause()
             await self._async_cancel_resend()
             if self._state.skip_candidate != target:
                 # Movement won the race while pause was in flight.  Restart
                 # from the new current room instead of skipping the wrong one.
+                LOGGER.debug(
+                    "[%s] Skip target changed from %r to %r while pausing; "
+                    "restarting from the current room instead; %s",
+                    self.vacuum_entity_id,
+                    target,
+                    self._state.skip_candidate,
+                    self._dbg,
+                )
                 if self._state.is_active:
                     try:
                         await self._execute_dispatch(self._state.start())
@@ -348,6 +488,9 @@ class VacuumQueueCoordinator:
     @_tracked_action
     async def async_return_home(self) -> None:
         """Request that the vacuum returns home and stop queue mutations."""
+        LOGGER.debug(
+            "[%s] Return home requested; %s", self.vacuum_entity_id, self._dbg
+        )
         if self._unloading:
             return
         async with self._operation_lock:
@@ -359,6 +502,12 @@ class VacuumQueueCoordinator:
     async def async_set_heavy_mode(self, enabled: bool) -> None:
         """Run every selected room with its heavy or normal profile."""
         enabled = bool(enabled)
+        LOGGER.debug(
+            "[%s] Heavy mode %s requested (currently %s)",
+            self.vacuum_entity_id,
+            "on" if enabled else "off",
+            "on" if self._heavy_mode else "off",
+        )
         if self._unloading or enabled == self._heavy_mode:
             return
         async with self._operation_lock:
@@ -370,15 +519,40 @@ class VacuumQueueCoordinator:
                 # The room list is unchanged, so the queue state machine
                 # cannot detect this edit; replace the running command once
                 # the debounce window closes.
+                LOGGER.debug(
+                    "[%s] Heavy mode changed during a run; replacing the "
+                    "command in %ss",
+                    self.vacuum_entity_id,
+                    RESEND_DEBOUNCE_SECONDS,
+                )
                 self._schedule_resend(
                     retry=True, delay=RESEND_DEBOUNCE_SECONDS
+                )
+            else:
+                LOGGER.debug(
+                    "[%s] Heavy mode stored; applies to the next Start "
+                    "(no active run with armed rooms)",
+                    self.vacuum_entity_id,
                 )
             self._notify()
 
     @_tracked_action
     async def handle_room_switch(self, area_id: str, is_on: bool) -> None:
         """Apply room intent and schedule a safe replacement when needed."""
+        LOGGER.debug(
+            "[%s] Room switch %r -> %s; %s",
+            self.vacuum_entity_id,
+            area_id,
+            "on" if is_on else "off",
+            self._dbg,
+        )
         if self._unloading or area_id not in self._rooms_by_area:
+            if area_id not in self._rooms_by_area:
+                LOGGER.debug(
+                    "[%s] Ignoring switch for unconfigured area %r",
+                    self.vacuum_entity_id,
+                    area_id,
+                )
             return
         async with self._operation_lock:
             if self._unloading:
@@ -386,6 +560,11 @@ class VacuumQueueCoordinator:
             request: DispatchRequest | None = None
             target = self._state.skip_candidate
             if not is_on and target == area_id:
+                LOGGER.debug(
+                    "[%s] Turning off the current room %r acts as Skip",
+                    self.vacuum_entity_id,
+                    area_id,
+                )
                 await self._pause()
                 await self._async_cancel_resend()
                 if self._state.skip_candidate == target:
@@ -418,6 +597,12 @@ class VacuumQueueCoordinator:
                 and self._state.safe_boundary_id is not None
             ):
                 self._schedule_resend(self._state.safe_boundary_id)
+            elif changed and self._state.is_active and self._state.resend_pending:
+                LOGGER.debug(
+                    "[%s] Room change queued; the replacement command waits "
+                    "for the tracker to report the next room boundary",
+                    self.vacuum_entity_id,
+                )
 
     def _schedule_exhausted_return(self) -> None:
         """Finish an exhausted run without blocking a tracker callback."""
@@ -439,6 +624,9 @@ class VacuumQueueCoordinator:
                     or self._state.selected_areas
                 ):
                     return
+                LOGGER.debug(
+                    "[%s] Queue exhausted; returning home", self.vacuum_entity_id
+                )
                 await self._execute_dispatch(
                     self._state.prepare_dispatch("queue_complete")
                 )
@@ -454,11 +642,37 @@ class VacuumQueueCoordinator:
         if self._unloading:
             return
         new_state = event.data.get("new_state")
+        old_state = event.data.get("old_state")
         old_observed = self._state.observed_area
         change = self._apply_tracker_state(
             new_state.state if new_state else None,
             completed_at=time.time(),
         )
+        LOGGER.debug(
+            "[%s] Tracker %r -> %r (mapped %r -> %r) completed=%r "
+            "resend_ready=%s exhausted=%s; %s",
+            self.vacuum_entity_id,
+            old_state.state if old_state else None,
+            new_state.state if new_state else None,
+            change.old_area,
+            change.new_area,
+            change.completed_area,
+            change.resend_ready,
+            change.run_exhausted,
+            self._dbg,
+        )
+        if (
+            new_state is not None
+            and change.new_area is None
+            and normalize_tracker_state(new_state.state) is not None
+        ):
+            LOGGER.debug(
+                "[%s] Tracker value %r is not mapped to any room (known values: "
+                "%s)",
+                self.vacuum_entity_id,
+                new_state.state,
+                sorted({*self._match_to_area, *self._derived.value_to_area}),
+            )
         if old_observed != self._state.observed_area:
             self._notify()
         if change.completed_area is not None:
@@ -486,13 +700,38 @@ class VacuumQueueCoordinator:
         new_state = event.data.get("new_state")
         activity = normalize_activity(new_state.state if new_state else None)
         old_activity = self._state.activity
+        selected_before = sorted(self._state.selected_areas)
+        dock_trip_before = self._state.is_dock_trip
         arrived_home = self._state.update_activity(activity)
+        if activity != old_activity:
+            LOGGER.debug(
+                "[%s] Vacuum activity %r -> %r; home flush=%s",
+                self.vacuum_entity_id,
+                old_activity,
+                activity,
+                arrived_home,
+            )
+        if arrived_home and selected_before:
+            LOGGER.debug(
+                "[%s] Cleared armed rooms %s because the vacuum went %r -> %r",
+                self.vacuum_entity_id,
+                selected_before,
+                old_activity,
+                activity,
+            )
         if arrived_home:
+            self._cancel_dock_timer()
             self._cancel_resend()
             self._resend_failures = 0
             self._schedule_save()
             self._notify()
             return
+        if self._state.is_dock_trip and not dock_trip_before:
+            self._dock_trip_started()
+            return
+        if dock_trip_before and not self._state.is_dock_trip:
+            self._cancel_dock_timer()
+            self._notify()
         if (
             activity != old_activity
             and activity == "cleaning"
@@ -511,9 +750,18 @@ class VacuumQueueCoordinator:
         if self._unloading:
             return
         self._rebuild_derived()
+        self._refresh_task_sensor()
         tracker_state = self.hass.states.get(self.tracker_entity_id)
         area_id = self._area_for_tracker_state(
             tracker_state.state if tracker_state else None
+        )
+        LOGGER.debug(
+            "[%s] Vacuum registry entry updated; re-derived mapping %s, "
+            "segments %s; tracker now maps to %r",
+            self.vacuum_entity_id,
+            self._derived.value_to_area,
+            self._derived.area_to_segments,
+            area_id,
         )
         if self._state.remap(area_id):
             self._notify()
@@ -521,6 +769,152 @@ class VacuumQueueCoordinator:
                 self._cancel_resend()
             elif self._state.resend_pending and self._is_cleaning():
                 self._schedule_resend(self._state.safe_boundary_id)
+
+    def _refresh_task_sensor(self) -> None:
+        """Find and follow the vacuum's task-in-progress sensor."""
+        try:
+            sensor = find_task_sensor(self.hass, self.vacuum_entity_id)
+        except Exception:  # Registry quirks must never block setup.
+            LOGGER.debug("Task sensor lookup failed", exc_info=True)
+            sensor = None
+        if sensor == self._task_sensor and (
+            sensor is None or self._task_sensor_unsub is not None
+        ):
+            return
+        if self._task_sensor_unsub:
+            self._task_sensor_unsub()
+            self._task_sensor_unsub = None
+        self._task_sensor = sensor
+        if sensor is None:
+            LOGGER.debug(
+                "[%s] No task sensor (Roborock 'Cleaning' binary sensor) found; "
+                "a dock trip ends the run after %ss at the dock",
+                self.vacuum_entity_id,
+                DOCK_TRIP_GRACE_SECONDS,
+            )
+            return
+        LOGGER.debug(
+            "[%s] Following task sensor %s (currently %r) for dock trips",
+            self.vacuum_entity_id,
+            sensor,
+            self._task_sensor_state(),
+        )
+        self._task_sensor_unsub = event_helper.async_track_state_change_event(
+            self.hass, [sensor], self._async_task_sensor_changed
+        )
+
+    def _task_sensor_state(self) -> str | None:
+        if self._task_sensor is None:
+            return None
+        state = self.hass.states.get(self._task_sensor)
+        return state.state if state else None
+
+    def _task_in_progress(self) -> bool | None:
+        """True/False from the task sensor, None when unknown or absent."""
+        state = self._task_sensor_state()
+        if state == "on":
+            return True
+        if state == "off":
+            return False
+        return None
+
+    def _dock_trip_started(self) -> None:
+        in_progress = self._task_in_progress()
+        if in_progress is False:
+            self._finish_dock_trip(f"task sensor {self._task_sensor} is off")
+            return
+        if in_progress is None:
+            LOGGER.debug(
+                "[%s] Dock trip: task state unknown, ending the run if the "
+                "vacuum is still at the dock in %ss",
+                self.vacuum_entity_id,
+                DOCK_TRIP_GRACE_SECONDS,
+            )
+            self._schedule_dock_timer()
+        else:
+            LOGGER.debug(
+                "[%s] Dock trip: %s reports the task still running; keeping "
+                "the queue until it turns off",
+                self.vacuum_entity_id,
+                self._task_sensor,
+            )
+        self._notify()
+
+    def _finish_dock_trip(self, reason: str) -> None:
+        if not self._state.finish_dock_trip():
+            return
+        LOGGER.debug(
+            "[%s] Dock trip ended the run (%s); %s",
+            self.vacuum_entity_id,
+            reason,
+            self._dbg,
+        )
+        self._cancel_dock_timer()
+        self._cancel_resend()
+        self._resend_failures = 0
+        self._schedule_save()
+        self._notify()
+
+    def _schedule_dock_timer(self) -> None:
+        if self._unloading or (self._dock_timer and not self._dock_timer.done()):
+            return
+        task = asyncio.create_task(
+            self._async_dock_timer(),
+            name=f"vacuum_queue_dock_trip_{self.entry_id}",
+        )
+        self._dock_timer = task
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    def _cancel_dock_timer(self) -> None:
+        task, self._dock_timer = self._dock_timer, None
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _async_dock_timer(self) -> None:
+        await asyncio.sleep(DOCK_TRIP_GRACE_SECONDS)
+        async with self._operation_lock:
+            if (
+                self._unloading
+                or not self._state.is_dock_trip
+                or self._state.activity not in HOME_ACTIVITIES
+            ):
+                return
+            if self._task_in_progress() is True:
+                LOGGER.debug(
+                    "[%s] Dock trip grace expired but %s says the task is "
+                    "running; keeping the queue",
+                    self.vacuum_entity_id,
+                    self._task_sensor,
+                )
+                return
+            self._finish_dock_trip(
+                f"still at the dock after {DOCK_TRIP_GRACE_SECONDS}s"
+            )
+
+    @callback
+    def _async_task_sensor_changed(self, event: Event) -> None:
+        if self._unloading:
+            return
+        new_state = event.data.get("new_state")
+        old_state = event.data.get("old_state")
+        LOGGER.debug(
+            "[%s] Task sensor %s %r -> %r (dock trip=%s)",
+            self.vacuum_entity_id,
+            self._task_sensor,
+            old_state.state if old_state else None,
+            new_state.state if new_state else None,
+            self._state.is_dock_trip,
+        )
+        if not self._state.is_dock_trip:
+            return
+        in_progress = self._task_in_progress()
+        if in_progress is False:
+            self._finish_dock_trip(f"task sensor {self._task_sensor} turned off")
+        elif in_progress is True:
+            self._cancel_dock_timer()
+        else:
+            self._schedule_dock_timer()
 
     def _apply_tracker_state(
         self, state: str | None, *, completed_at: float
@@ -530,6 +924,12 @@ class VacuumQueueCoordinator:
 
     def _rebuild_derived(self) -> None:
         self._derived = async_derive_mapping(self.hass, self.vacuum_entity_id)
+        LOGGER.debug(
+            "[%s] Derived mapping: tracker values %s, segments %s",
+            self.vacuum_entity_id,
+            self._derived.value_to_area,
+            self._derived.area_to_segments,
+        )
 
     def _area_for_tracker_state(self, state: str | None) -> str | None:
         key = normalize_tracker_state(state)
@@ -539,6 +939,9 @@ class VacuumQueueCoordinator:
 
     async def _async_request_return(self) -> None:
         """Issue return-to-base and commit the local run transition on success."""
+        LOGGER.debug(
+            "[%s] Calling vacuum.%s", self.vacuum_entity_id, VACUUM_RETURN_TO_BASE
+        )
         await self.hass.services.async_call(
             "vacuum",
             VACUUM_RETURN_TO_BASE,
@@ -554,12 +957,25 @@ class VacuumQueueCoordinator:
         self._notify()
 
     async def _execute_dispatch(self, request: DispatchRequest) -> None:
+        LOGGER.debug(
+            "[%s] Dispatch %s (generation %s): %s; %s",
+            self.vacuum_entity_id,
+            request.reason,
+            request.generation,
+            list(request.areas) or "no rooms left -> return home",
+            self._dbg,
+        )
         if not request.areas:
             if not self._state.is_active:
                 return
             try:
                 await self._async_request_return()
-            except Exception:
+            except Exception as err:
+                LOGGER.debug(
+                    "[%s] Return-to-base failed (%s); will retry",
+                    self.vacuum_entity_id,
+                    err,
+                )
                 self._state.mark_retry_required()
                 self._schedule_failed_retry()
                 raise
@@ -567,7 +983,14 @@ class VacuumQueueCoordinator:
         observed_before_dispatch = self._state.observed_area
         try:
             await self._clean_areas(list(request.areas))
-        except Exception:
+        except Exception as err:
+            LOGGER.debug(
+                "[%s] Dispatch %s failed: %s: %s",
+                self.vacuum_entity_id,
+                request.reason,
+                type(err).__name__,
+                err,
+            )
             self._state.dispatch_failed(request)
             if self._resend_task is not asyncio.current_task():
                 self._schedule_failed_retry()
@@ -578,11 +1001,25 @@ class VacuumQueueCoordinator:
             and self._state.observed_area is not None
             and self._state.observed_area != observed_before_dispatch
         ):
-            self._state.acknowledge_dispatch_movement(
+            acknowledged = self._state.acknowledge_dispatch_movement(
                 observed_before_dispatch,
                 self._state.observed_area,
                 completed_at=time.time(),
             )
+            LOGGER.debug(
+                "[%s] Tracker moved %r -> %r during the service call; "
+                "completed %r",
+                self.vacuum_entity_id,
+                observed_before_dispatch,
+                self._state.observed_area,
+                acknowledged,
+            )
+        LOGGER.debug(
+            "[%s] Dispatch %s accepted; %s",
+            self.vacuum_entity_id,
+            request.reason,
+            self._dbg,
+        )
         self._resend_failures = 0
         if self._state.is_active and not self._state.selected_areas:
             try:
@@ -597,6 +1034,11 @@ class VacuumQueueCoordinator:
         # always uses the segment command.  Normal mode keeps the native
         # service as its fast path.
         if not self._heavy_mode:
+            LOGGER.debug(
+                "[%s] Calling vacuum.clean_area cleaning_area_id=%s",
+                self.vacuum_entity_id,
+                areas,
+            )
             try:
                 await self.hass.services.async_call(
                     "vacuum",
@@ -639,6 +1081,14 @@ class VacuumQueueCoordinator:
                     if str(segment).strip()
                 )
             )
+            LOGGER.debug(
+                "[%s] Segments for %r: configured %s + derived %s -> %s",
+                self.vacuum_entity_id,
+                area_id,
+                configured_segments,
+                self._derived.area_to_segments.get(area_id, []),
+                segments_by_area[area_id],
+            )
 
         missing = [
             area_id for area_id, segments in segments_by_area.items() if not segments
@@ -649,13 +1099,21 @@ class VacuumQueueCoordinator:
                 + ", ".join(missing)
                 + (" (required in heavy mode)" if self._heavy_mode else "")
             )
+        params = self._segment_clean_params(areas, segments_by_area)
+        LOGGER.debug(
+            "[%s] Calling vacuum.send_command app_segment_clean (heavy mode %s) "
+            "params=%s",
+            self.vacuum_entity_id,
+            "on" if self._heavy_mode else "off",
+            params,
+        )
         await self.hass.services.async_call(
             "vacuum",
             "send_command",
             {
                 "entity_id": self.vacuum_entity_id,
                 "command": "app_segment_clean",
-                "params": self._segment_clean_params(areas, segments_by_area),
+                "params": params,
             },
             blocking=True,
         )
@@ -684,6 +1142,7 @@ class VacuumQueueCoordinator:
         return params
 
     async def _pause(self) -> None:
+        LOGGER.debug("[%s] Calling vacuum.pause", self.vacuum_entity_id)
         await self.hass.services.async_call(
             "vacuum", "pause", {"entity_id": self.vacuum_entity_id}, blocking=True
         )
@@ -722,7 +1181,18 @@ class VacuumQueueCoordinator:
         if change_resend_boundary:
             boundary_id = self._state.safe_boundary_id
         if not retry and boundary_id is None:
+            LOGGER.debug(
+                "[%s] Not scheduling a replacement: no confirmed room boundary",
+                self.vacuum_entity_id,
+            )
             return
+        LOGGER.debug(
+            "[%s] Scheduling %s in %ss (boundary %s)",
+            self.vacuum_entity_id,
+            "retry" if retry else "replacement",
+            delay,
+            boundary_id,
+        )
         self._cancel_resend()
         self._resend_boundary_id = boundary_id
         self._resend_task = asyncio.create_task(
@@ -746,6 +1216,13 @@ class VacuumQueueCoordinator:
             self._resend_failures += 1
             if self._resend_failures <= 3:
                 self._schedule_resend(retry=True, delay=delay)
+            else:
+                LOGGER.warning(
+                    "Giving up on the Vacuum Queue command for %s after %s "
+                    "failed attempts; press Start to retry",
+                    self.vacuum_entity_id,
+                    self._resend_failures - 1,
+                )
 
     async def _async_delayed_resend(
         self,
@@ -757,11 +1234,23 @@ class VacuumQueueCoordinator:
         try:
             await asyncio.sleep(delay)
             async with self._operation_lock:
-                if self._unloading or not (
-                    self._state.is_active and self._state.resend_pending
-                ):
+                if self._unloading:
+                    return
+                if not (self._state.is_active and self._state.resend_pending):
+                    LOGGER.debug(
+                        "[%s] Delayed %s dropped: nothing pending; %s",
+                        self.vacuum_entity_id,
+                        "retry" if retry else "replacement",
+                        self._dbg,
+                    )
                     return
                 if self._state.activity in HOME_ACTIVITIES:
+                    LOGGER.debug(
+                        "[%s] Delayed %s dropped: vacuum is %r",
+                        self.vacuum_entity_id,
+                        "retry" if retry else "replacement",
+                        self._state.activity,
+                    )
                     return
                 if not retry:
                     if (
@@ -769,17 +1258,39 @@ class VacuumQueueCoordinator:
                         or self._state.safe_boundary_id != boundary_id
                         or not self._is_cleaning()
                     ):
+                        LOGGER.debug(
+                            "[%s] Replacement dropped: boundary %s is now %s, "
+                            "activity %r",
+                            self.vacuum_entity_id,
+                            boundary_id,
+                            self._state.safe_boundary_id,
+                            self._state.activity,
+                        )
                         return
                     await self._pause()
                     if (
                         self._state.safe_boundary_id != boundary_id
                         or self._state.observed_area is None
                     ):
+                        LOGGER.debug(
+                            "[%s] Replacement dropped after pause: boundary "
+                            "%s is now %s, observed %r",
+                            self.vacuum_entity_id,
+                            boundary_id,
+                            self._state.safe_boundary_id,
+                            self._state.observed_area,
+                        )
                         return
                 if self._unloading or self._state.activity in {
                     "error",
                     "unavailable",
                 }:
+                    LOGGER.debug(
+                        "[%s] Delayed %s dropped: vacuum is %r",
+                        self.vacuum_entity_id,
+                        "retry" if retry else "replacement",
+                        self._state.activity,
+                    )
                     return
                 request = self._state.prepare_dispatch("retry" if retry else "resend")
                 await self._execute_dispatch(request)
@@ -820,6 +1331,12 @@ class VacuumQueueCoordinator:
             LOGGER.exception("Failed to save Vacuum Queue state")
 
     async def _async_save_now(self) -> None:
+        LOGGER.debug(
+            "[%s] Saving switches_on=%s heavy_mode=%s",
+            self.vacuum_entity_id,
+            sorted(self._state.selected_areas),
+            self._heavy_mode,
+        )
         await self._store.async_save(
             self._state.last_cleaned,
             sorted(self._state.selected_areas),

@@ -15,7 +15,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.vacuum_queue import CARD_PATH, CARD_URL
 from custom_components.vacuum_queue.const import DOMAIN
 
-from helpers import TRACKER, VACUUM
+from helpers import TASK_SENSOR, TRACKER, VACUUM
 
 
 def _entity_ids(hass: HomeAssistant, entry: MockConfigEntry, domain: str) -> list[str]:
@@ -31,6 +31,14 @@ def _entity_ids(hass: HomeAssistant, entry: MockConfigEntry, domain: str) -> lis
 def _is_heavy_switch(hass: HomeAssistant, entity_id: str) -> bool:
     state = hass.states.get(entity_id)
     return bool(state and state.attributes.get("mode_switch"))
+
+
+def _button(hass: HomeAssistant, entry: MockConfigEntry, action: str) -> str:
+    return next(
+        entity_id
+        for entity_id in _entity_ids(hass, entry, "button")
+        if entity_id.endswith(f"_{action}")
+    )
 
 
 def _room_switches(hass: HomeAssistant, entry: MockConfigEntry) -> list[str]:
@@ -112,10 +120,56 @@ async def test_start_service_dispatches_and_home_flushes(
 
     hass.states.async_set(VACUUM, "cleaning")
     await hass.async_block_till_done()
+    # Without a task sensor, a return mid-run is a dock trip (mop wash,
+    # recharge) and keeps the queue.
     hass.states.async_set(VACUUM, "returning")
     await hass.async_block_till_done()
     for entity_id in switches:
-        assert hass.states.get(entity_id).state == "off"
+        assert hass.states.get(entity_id).state == "on"
+    skip = _button(hass, entry, "skip")
+    assert hass.states.get(skip).attributes["dock_trip"] is True
+    assert hass.states.get(skip).attributes["task_sensor"] is None
+
+
+async def test_roborock_dock_trip_waits_for_cleaning_sensor(
+    hass: HomeAssistant,
+    roborock_entry: MockConfigEntry,
+    vacuum_calls: list[ServiceCall],
+) -> None:
+    entry = roborock_entry
+    switches = _room_switches(hass, entry)
+    skip = _button(hass, entry, "skip")
+    assert hass.states.get(skip).attributes["task_sensor"] == TASK_SENSOR
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switches}, blocking=True
+    )
+    await hass.services.async_call(
+        DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
+    )
+    hass.states.async_set(TASK_SENSOR, "on")
+    hass.states.async_set(VACUUM, "cleaning")
+    await hass.async_block_till_done()
+
+    # Going to wash the mop: Roborock reports returning, then docked.
+    hass.states.async_set(VACUUM, "returning")
+    hass.states.async_set(VACUUM, "docked")
+    await hass.async_block_till_done()
+    assert hass.states.get(skip).attributes["dock_trip"] is True
+    assert all(hass.states.get(s).state == "on" for s in switches)
+
+    hass.states.async_set(VACUUM, "cleaning")
+    await hass.async_block_till_done()
+    assert hass.states.get(skip).attributes["dock_trip"] is False
+    assert hass.states.get(skip).attributes["queue_active"] is True
+
+    # Task finished: the sensor turns off while heading home.
+    hass.states.async_set(VACUUM, "returning")
+    await hass.async_block_till_done()
+    assert all(hass.states.get(s).state == "on" for s in switches)
+    hass.states.async_set(TASK_SENSOR, "off")
+    await hass.async_block_till_done()
+    assert all(hass.states.get(s).state == "off" for s in switches)
+    assert hass.states.get(skip).attributes["queue_active"] is False
 
 
 async def test_heavy_mode_sends_per_room_segment_command(

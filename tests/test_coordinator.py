@@ -54,6 +54,7 @@ const.DEFAULT_HEAVY_PASSES = 2
 const.MAX_HEAVY_PASSES = 3
 const.LOGGER = logging.getLogger("vacuum_queue_test")
 const.RESEND_DEBOUNCE_SECONDS = 0.001
+const.DOCK_TRIP_GRACE_SECONDS = 900
 const.VACUUM_RETURN_TO_BASE = "return_to_base"
 sys.modules[const.__name__] = const
 
@@ -114,8 +115,17 @@ def async_derive_mapping(hass, entity_id):
     return DerivedMapping()
 
 
+# Vacuum entity ID -> task sensor entity ID returned by the fake lookup.
+TASK_SENSORS: dict[str, str] = {}
+
+
+def find_task_sensor(hass, entity_id):
+    return TASK_SENSORS.get(entity_id)
+
+
 mapping.DerivedMapping = DerivedMapping
 mapping.async_derive_mapping = async_derive_mapping
+mapping.find_task_sensor = find_task_sensor
 sys.modules[mapping.__name__] = mapping
 
 store = types.ModuleType(f"{PACKAGE_NAME}.store")
@@ -220,12 +230,15 @@ class CoordinatorTestCase(unittest.IsolatedAsyncioTestCase):
         self.hass = FakeHass()
         self.coordinators: list[Any] = []
         coordinator_module.RESEND_DEBOUNCE_SECONDS = 0.001
+        coordinator_module.DOCK_TRIP_GRACE_SECONDS = 900
         coordinator_module.LOGGER.disabled = True
+        TASK_SENSORS.clear()
 
     async def asyncTearDown(self) -> None:
         for coordinator in self.coordinators:
             await coordinator.async_unload()
         coordinator_module.LOGGER.disabled = False
+        TASK_SENSORS.clear()
 
     def make_coordinator(
         self,
@@ -403,6 +416,106 @@ class TrackerAndHomeTests(CoordinatorTestCase):
                 )
                 self.assertFalse(coordinator.is_active)
                 self.assertEqual(coordinator._state.selected_areas, frozenset())
+
+    async def started_dock_trip(self, *, sensor: str | None):
+        if sensor is not None:
+            TASK_SENSORS["vacuum.test"] = "binary_sensor.test_cleaning"
+            self.hass.states["binary_sensor.test_cleaning"] = FakeState(sensor)
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen"},
+            current="living",
+            activity="cleaning",
+        )
+        coordinator._refresh_task_sensor()
+        await coordinator.async_start()
+        await coordinator._async_vacuum_changed(
+            Event({"new_state": FakeState("returning")})
+        )
+        return coordinator
+
+    async def test_dock_trip_keeps_queue_while_task_sensor_on(self) -> None:
+        coordinator = await self.started_dock_trip(sensor="on")
+
+        self.assertTrue(coordinator.is_active)
+        self.assertTrue(coordinator.is_dock_trip)
+        self.assertTrue(coordinator.can_skip)
+        self.assertTrue(coordinator.is_room_on("kitchen"))
+        self.assertIsNone(coordinator._dock_timer)
+
+        await coordinator._async_vacuum_changed(
+            Event({"new_state": FakeState("docked")})
+        )
+        await coordinator._async_vacuum_changed(
+            Event({"new_state": FakeState("cleaning")})
+        )
+        self.assertFalse(coordinator.is_dock_trip)
+        self.assertTrue(coordinator.is_room_on("living_room"))
+        self.assertEqual(self.service_names(coordinator), ["clean_area"])
+
+    async def test_task_sensor_off_ends_dock_trip(self) -> None:
+        coordinator = await self.started_dock_trip(sensor="on")
+
+        self.hass.states["binary_sensor.test_cleaning"] = FakeState("off")
+        coordinator._async_task_sensor_changed(
+            Event(
+                {
+                    "old_state": FakeState("on"),
+                    "new_state": FakeState("off"),
+                }
+            )
+        )
+
+        self.assertFalse(coordinator.is_active)
+        self.assertFalse(coordinator.is_dock_trip)
+        self.assertEqual(coordinator._state.selected_areas, frozenset())
+
+    async def test_task_already_off_ends_run_on_return(self) -> None:
+        coordinator = await self.started_dock_trip(sensor="off")
+
+        self.assertFalse(coordinator.is_active)
+        self.assertEqual(coordinator._state.selected_areas, frozenset())
+
+    async def test_dock_trip_without_task_sensor_ends_after_grace(self) -> None:
+        coordinator_module.DOCK_TRIP_GRACE_SECONDS = 0.01
+        coordinator = await self.started_dock_trip(sensor=None)
+        self.assertTrue(coordinator.is_dock_trip)
+        self.assertTrue(coordinator.is_room_on("kitchen"))
+
+        await asyncio.sleep(0.05)
+
+        self.assertFalse(coordinator.is_active)
+        self.assertEqual(coordinator._state.selected_areas, frozenset())
+
+    async def test_resuming_before_grace_keeps_queue(self) -> None:
+        coordinator_module.DOCK_TRIP_GRACE_SECONDS = 0.02
+        coordinator = await self.started_dock_trip(sensor=None)
+        await coordinator._async_vacuum_changed(
+            Event({"new_state": FakeState("cleaning")})
+        )
+
+        await asyncio.sleep(0.05)
+
+        self.assertTrue(coordinator.is_active)
+        self.assertTrue(coordinator.is_room_on("kitchen"))
+
+    async def test_start_during_unconfirmed_dock_trip_starts_fresh(self) -> None:
+        coordinator = await self.started_dock_trip(sensor=None)
+
+        await coordinator.async_start()
+
+        self.assertEqual(
+            self.service_names(coordinator), ["clean_area", "clean_area"]
+        )
+        self.assertFalse(coordinator.is_dock_trip)
+        self.assertIsNone(coordinator._dock_timer)
+
+    async def test_start_during_running_dock_trip_is_ignored(self) -> None:
+        coordinator = await self.started_dock_trip(sensor="on")
+
+        await coordinator.async_start()
+
+        self.assertEqual(self.service_names(coordinator), ["clean_area"])
+        self.assertTrue(coordinator.is_dock_trip)
 
     async def test_repeated_home_activity_does_not_reflush(self) -> None:
         coordinator = self.make_coordinator(

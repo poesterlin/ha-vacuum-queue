@@ -476,17 +476,119 @@ class QueueMutationTests(QueueTestCase):
 
 
 class ActivityTests(QueueTestCase):
-    def test_each_home_transition_flushes_and_ends_run(self) -> None:
+    def test_home_transition_during_run_is_a_dock_trip(self) -> None:
+        # Mop washing, bin emptying and recharging report returning/docked
+        # mid-run; the vacuum resumes its own command afterwards.
         for activity in HOME_ACTIVITIES:
             with self.subTest(activity=activity):
                 state, _ = self.started(
                     {"living_room", "kitchen"}, current="living_room"
                 )
-                self.assertTrue(state.update_activity(activity))
+                state.update_activity("cleaning")
+                self.assertFalse(state.update_activity(activity))
+                self.assertTrue(state.is_dock_trip)
+                self.assertTrue(state.is_active)
+                self.assertEqual(
+                    state.selected_areas, frozenset({"living_room", "kitchen"})
+                )
+                self.assertEqual(state.skip_candidate, "living_room")
+
+    def test_finished_dock_trip_flushes_and_ends_run(self) -> None:
+        for activity in HOME_ACTIVITIES:
+            with self.subTest(activity=activity):
+                state, _ = self.started(
+                    {"living_room", "kitchen"}, current="living_room"
+                )
+                state.update_activity(activity)
+                self.assertTrue(state.finish_dock_trip())
+                self.assertFalse(state.is_dock_trip)
                 self.assertEqual(state.selected_areas, frozenset())
                 self.assertFalse(state.is_active)
                 self.assertFalse(state.resend_pending)
                 self.assertEqual(state.issued_areas, ())
+                self.assertFalse(state.finish_dock_trip())
+
+    def test_dock_trip_path_does_not_complete_rooms(self) -> None:
+        state, _ = self.started(
+            {"living_room", "kitchen", "hall"}, current="living_room"
+        )
+        state.update_activity("cleaning")
+        state.update_activity("returning")
+        # On the way to the dock: through a later queued room, then the dock.
+        for area in ("kitchen", "bedroom", None):
+            change = state.observe(area, completed_at=10)
+            self.assertIsNone(change.completed_area)
+            self.assertFalse(change.run_exhausted)
+        state.update_activity("docked")
+        state.update_activity("cleaning")
+        self.assertFalse(state.is_dock_trip)
+        # Driving back crosses the dock room before reaching the room again.
+        self.assertIsNone(state.observe("bedroom", completed_at=11).completed_area)
+        self.assertIsNone(
+            state.observe("living_room", completed_at=12).completed_area
+        )
+        self.assertEqual(state.in_flight_area, "living_room")
+        self.assertEqual(
+            state.observe("kitchen", completed_at=13).completed_area,
+            "living_room",
+        )
+        self.assertEqual(state.in_flight_area, "kitchen")
+
+    def test_dock_trip_resumed_in_same_room_keeps_anchor(self) -> None:
+        state, _ = self.started({"living_room", "kitchen"}, current="living_room")
+        state.update_activity("cleaning")
+        state.update_activity("returning")
+        state.update_activity("cleaning")
+        # The tracker never left the room, so leaving it now completes it.
+        self.assertEqual(
+            state.observe("kitchen", completed_at=5).completed_area, "living_room"
+        )
+
+    def test_dock_trip_ends_when_vacuum_stops_elsewhere(self) -> None:
+        state, _ = self.started({"living_room"}, current="living_room")
+        state.update_activity("returning")
+        self.assertFalse(state.update_activity("idle"))
+        self.assertFalse(state.is_dock_trip)
+        self.assertTrue(state.is_active)
+
+    def test_dock_trip_survives_telemetry_loss(self) -> None:
+        state, _ = self.started({"living_room"}, current="living_room")
+        state.update_activity("returning")
+        state.update_activity("unavailable")
+        self.assertTrue(state.is_dock_trip)
+        self.assertFalse(state.update_activity("docked"))
+        self.assertTrue(state.is_dock_trip)
+        self.assertEqual(state.selected_areas, frozenset({"living_room"}))
+
+    def test_explicit_return_during_dock_trip_flushes(self) -> None:
+        state, _ = self.started({"living_room"}, current="living_room")
+        state.update_activity("returning")
+        state.request_return()
+        self.assertFalse(state.is_dock_trip)
+        state.update_activity("cleaning")
+        self.assertTrue(state.update_activity("returning"))
+        self.assertEqual(state.selected_areas, frozenset())
+
+    def test_start_clears_dock_trip(self) -> None:
+        state, _ = self.started({"living_room", "kitchen"}, current="living_room")
+        state.update_activity("docked")
+        request = state.start()
+        self.assertFalse(state.is_dock_trip)
+        self.assertEqual(request.areas, ("living_room", "kitchen"))
+
+    def test_telemetry_recovery_to_home_keeps_armed_rooms(self) -> None:
+        for previous in (None, "unknown", "unavailable"):
+            with self.subTest(previous=previous):
+                state = self.state({"living_room"}, activity=previous)
+                self.assertFalse(state.update_activity("docked"))
+                self.assertEqual(
+                    state.selected_areas, frozenset({"living_room"})
+                )
+
+    def test_arrival_without_run_still_flushes_armed_rooms(self) -> None:
+        state = self.state({"living_room"}, activity="idle")
+        self.assertTrue(state.update_activity("docked"))
+        self.assertEqual(state.selected_areas, frozenset())
 
     def test_repeated_home_activity_does_not_flush_twice(self) -> None:
         state = self.state({"living_room"}, activity="docked")
