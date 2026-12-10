@@ -277,32 +277,116 @@ class CompletionTests(QueueTestCase):
         self.assertEqual(recovered.completed_area, "living_room")
         self.assertEqual(state.last_cleaned["living_room"], 123)
 
-    def test_jump_advances_to_another_issued_room(self) -> None:
+    def test_leaving_room_via_later_queued_hallway_advances_in_issued_order(
+        self,
+    ) -> None:
         state, _ = self.started(
             {"living_room", "kitchen", "hall", "bedroom"},
             current="living_room",
         )
 
+        # Driving into the queued hallway on the way from living_room to
+        # kitchen completes living_room and targets kitchen next without
+        # latching onto hall (which would falsely complete hall on arrival).
         change = state.observe("hall", completed_at=50)
 
         self.assertEqual(change.completed_area, "living_room")
-        self.assertEqual(state.in_flight_area, "hall")
+        self.assertEqual(state.in_flight_area, "kitchen")
         self.assertEqual(
             state.selected_areas, frozenset({"kitchen", "hall", "bedroom"})
         )
         self.assertIn("kitchen", state.issued_areas)
 
+        arrived = state.observe("kitchen", completed_at=60)
+        self.assertIsNone(arrived.completed_area)
+        self.assertEqual(state.in_flight_area, "kitchen")
+        self.assertEqual(
+            state.selected_areas, frozenset({"kitchen", "hall", "bedroom"})
+        )
+
+    def test_transiting_queued_hallway_from_dock_does_not_complete_rooms(
+        self,
+    ) -> None:
+        # Docked in bedroom (unselected); kitchen then hall are queued.
+        # Crossing hall on the way to kitchen must not complete kitchen or hall.
+        state, request = self.started(
+            {"kitchen", "hall"}, current="bedroom"
+        )
+        self.assertEqual(request.areas, ("kitchen", "hall"))
+        self.assertEqual(state.in_flight_area, "kitchen")
+
+        transit = state.observe("hall", completed_at=100)
+        self.assertIsNone(transit.completed_area)
+        self.assertFalse(transit.run_exhausted)
+        self.assertEqual(state.in_flight_area, "kitchen")
+        self.assertEqual(state.selected_areas, frozenset({"kitchen", "hall"}))
+
+        arrived = state.observe("kitchen", completed_at=130)
+        self.assertIsNone(arrived.completed_area)
+        self.assertFalse(arrived.run_exhausted)
+        self.assertEqual(state.in_flight_area, "kitchen")
+        self.assertEqual(state.selected_areas, frozenset({"kitchen", "hall"}))
+
+        done_kitchen = state.observe("hall", completed_at=400)
+        self.assertEqual(done_kitchen.completed_area, "kitchen")
+        self.assertFalse(done_kitchen.run_exhausted)
+        self.assertEqual(state.in_flight_area, "hall")
+        self.assertEqual(state.selected_areas, frozenset({"hall"}))
+
+        done_hall = state.observe("bedroom", completed_at=700)
+        self.assertEqual(done_hall.completed_area, "hall")
+        self.assertTrue(done_hall.run_exhausted)
+        self.assertEqual(state.selected_areas, frozenset())
+        self.assertEqual(state.last_cleaned, {"kitchen": 400, "hall": 700})
+
+    def test_central_hallway_survived_across_multiple_room_transitions(
+        self,
+    ) -> None:
+        # Three rooms where hall connects every room; hall is last in order.
+        state, request = self.started(
+            {"living_room", "kitchen", "hall"}, current="bedroom"
+        )
+        self.assertEqual(request.areas, ("living_room", "kitchen", "hall"))
+
+        for area, ts in (
+            ("hall", 10),
+            ("living_room", 20),
+            ("hall", 100),  # completes living_room; next target is kitchen
+            ("kitchen", 110),
+            ("hall", 200),  # completes kitchen; next target is hall
+        ):
+            state.observe(area, completed_at=ts)
+
+        self.assertEqual(state.selected_areas, frozenset({"hall"}))
+        self.assertEqual(state.in_flight_area, "hall")
+        self.assertEqual(
+            state.last_cleaned, {"living_room": 100, "kitchen": 200}
+        )
+
+        final = state.observe("bedroom", completed_at=300)
+        self.assertEqual(final.completed_area, "hall")
+        self.assertTrue(final.run_exhausted)
+        self.assertEqual(state.last_cleaned["hall"], 300)
+
     def test_unselected_location_never_gets_clean_timestamp(self) -> None:
         state, _ = self.started({"living_room", "kitchen"}, current="hall")
 
-        state.observe("kitchen", completed_at=100)
-        state.observe("hall", completed_at=200)
+        # Driving straight into kitchen without entering living_room does not
+        # falsely complete living_room.
+        self.assertIsNone(state.observe("kitchen", completed_at=50).completed_area)
+        self.assertEqual(
+            state.selected_areas, frozenset({"living_room", "kitchen"})
+        )
+
+        # Visiting living_room then kitchen then returning to hall completes
+        # both queued rooms and never records hall.
+        state.observe("living_room", completed_at=100)
+        state.observe("kitchen", completed_at=200)
+        state.observe("hall", completed_at=300)
 
         self.assertNotIn("hall", state.last_cleaned)
-        # Reaching a later issued room proves the earlier assignment advanced;
-        # the unselected transit room itself is never completed.
         self.assertEqual(
-            state.last_cleaned, {"living_room": 100, "kitchen": 200}
+            state.last_cleaned, {"living_room": 200, "kitchen": 300}
         )
         self.assertEqual(state.selected_areas, frozenset())
 
@@ -391,14 +475,16 @@ class QueueMutationTests(QueueTestCase):
         state, _ = self.started(
             {"living_room", "kitchen", "hall"}, current="living_room"
         )
-        state.observe("hall", completed_at=100)  # Kitchen was skipped by device.
-        self.assertEqual(state.in_flight_area, "hall")
+        # Moving into hall completes living_room and keeps kitchen next in
+        # flight while the vacuum is crossing hall.
+        state.observe("hall", completed_at=100)
+        self.assertEqual(state.in_flight_area, "kitchen")
 
         request = state.skip()
         self.assertIsNotNone(request)
         assert request is not None
-        self.assertEqual(request.areas, ("kitchen",))
-        self.assertNotIn("hall", state.selected_areas)
+        self.assertEqual(request.areas, ("hall",))
+        self.assertNotIn("kitchen", state.selected_areas)
         self.assertEqual(state.last_cleaned["living_room"], 100)
 
     def test_set_room_rejects_implicit_current_removal(self) -> None:
@@ -474,6 +560,38 @@ class QueueMutationTests(QueueTestCase):
         )
         self.assertEqual(state.issued_areas, ("living_room", "kitchen"))
 
+    def test_split_batch_keeps_later_rooms_without_interrupting_current_batch(
+        self,
+    ) -> None:
+        state = self.state(
+            {"living_room", "kitchen", "hall"}, current="living_room"
+        )
+        request = state.start()
+        self.assertEqual(request.areas, ("living_room", "kitchen", "hall"))
+        state.dispatch_succeeded(
+            request, issued_areas=("living_room", "kitchen"), batch_split=True
+        )
+
+        self.assertFalse(state.resend_pending)
+        self.assertTrue(state.has_next_batch)
+
+        # Completing the first room in a 2-room batch must not trigger a
+        # replacement while the second room of the same batch is still running.
+        step = state.observe("kitchen", completed_at=100)
+        self.assertEqual(step.completed_area, "living_room")
+        self.assertEqual(state.in_flight_area, "kitchen")
+        self.assertFalse(state.resend_pending)
+        self.assertFalse(step.resend_ready)
+
+        # Completing the batch plans the remaining room(s).
+        next_req = state.complete_issued_batch(completed_at=200)
+        self.assertIsNotNone(next_req)
+        assert next_req is not None
+        self.assertEqual(next_req.areas, ("hall",))
+        self.assertEqual(state.selected_areas, frozenset({"hall"}))
+        self.assertEqual(state.last_cleaned["kitchen"], 200)
+        self.assertFalse(state.has_next_batch)
+
 
 class ActivityTests(QueueTestCase):
     def test_home_transition_during_run_is_a_dock_trip(self) -> None:
@@ -533,6 +651,32 @@ class ActivityTests(QueueTestCase):
             "living_room",
         )
         self.assertEqual(state.in_flight_area, "kitchen")
+
+    def test_dock_trip_resume_through_later_queued_room_keeps_assignment(
+        self,
+    ) -> None:
+        state, _ = self.started(
+            {"kitchen", "hall"}, current="kitchen"
+        )
+        state.update_activity("cleaning")
+        state.update_activity("returning")
+        state.observe("hall", completed_at=10)
+        state.observe("bedroom", completed_at=11)
+        state.update_activity("docked")
+        state.update_activity("cleaning")
+        # Driving back from the dock through hall to resume kitchen must not
+        # complete kitchen or latch onto hall.
+        self.assertIsNone(state.observe("hall", completed_at=12).completed_area)
+        self.assertEqual(state.in_flight_area, "kitchen")
+        self.assertIsNone(
+            state.observe("kitchen", completed_at=13).completed_area
+        )
+        self.assertEqual(state.in_flight_area, "kitchen")
+        self.assertEqual(state.selected_areas, frozenset({"kitchen", "hall"}))
+        self.assertEqual(
+            state.observe("hall", completed_at=20).completed_area, "kitchen"
+        )
+        self.assertEqual(state.in_flight_area, "hall")
 
     def test_dock_trip_resumed_in_same_room_keeps_anchor(self) -> None:
         state, _ = self.started({"living_room", "kitchen"}, current="living_room")
@@ -756,18 +900,24 @@ class RecoveryAndConcurrencyTests(QueueTestCase):
         self.assertEqual(state.in_flight_area, "kitchen")
         self.assertEqual(state.issued_areas, ("kitchen",))
 
-    def test_entering_later_issued_room_reconciles_pending_order(self) -> None:
+    def test_entering_later_issued_room_does_not_reorder_in_flight(self) -> None:
         state, _ = self.started(
             {"living_room", "kitchen", "bedroom"}, current="living_room"
         )
 
+        # Leaving living_room into an unselected hall advances in_flight to
+        # kitchen; crossing bedroom does not hijack in_flight or trigger a
+        # spurious replacement command.
         state.observe("hall", completed_at=10)
+        self.assertEqual(state.in_flight_area, "kitchen")
         change = state.observe("bedroom", completed_at=20)
 
-        self.assertTrue(state.resend_pending)
-        self.assertTrue(change.resend_ready)
+        self.assertIsNone(change.completed_area)
+        self.assertEqual(state.in_flight_area, "kitchen")
+        self.assertFalse(state.resend_pending)
+        self.assertFalse(change.resend_ready)
         self.assertEqual(
-            state.prepare_dispatch().areas, ("bedroom", "kitchen")
+            state.prepare_dispatch().areas, ("kitchen", "bedroom")
         )
 
     def test_dispatch_movement_to_unselected_room_is_not_acknowledged(
@@ -797,10 +947,18 @@ class RecoveryAndConcurrencyTests(QueueTestCase):
         self.assertEqual(request.areas, ("hall", "kitchen"))
         state.dispatch_succeeded(request)
 
-        change = state.observe("kitchen", completed_at=20)
+        # Observing kitchen before hall was ever entered must not complete hall
+        # or reuse the pre-run kitchen predecessor.
+        transit = state.observe("kitchen", completed_at=20)
+        self.assertIsNone(transit.completed_area)
+        self.assertEqual(state.in_flight_area, "hall")
+        self.assertEqual(state.selected_areas, frozenset({"hall", "kitchen"}))
+
+        state.observe("hall", completed_at=25)
+        change = state.observe("kitchen", completed_at=30)
 
         self.assertEqual(change.completed_area, "hall")
-        self.assertEqual(state.last_cleaned["hall"], 20)
+        self.assertEqual(state.last_cleaned["hall"], 30)
         self.assertEqual(state.in_flight_area, "kitchen")
 
     def test_mapping_remap_does_not_complete_or_move_away(self) -> None:

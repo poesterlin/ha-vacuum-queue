@@ -5,9 +5,9 @@
     "config_flow": true,
     "dependencies": ["frontend", "http", "lovelace"],
     "documentation": "https://github.com/poesterlin/ha-vacuum-queue",
-    "integration_type": "helper",
+    "integration_type": "service",
     "iot_class": "calculated",
     "issue_tracker": "https://github.com/poesterlin/ha-vacuum-queue/issues",
     "requirements": [],
-    "version": "0.5.0"
+    "version": "0.5.1"
 }

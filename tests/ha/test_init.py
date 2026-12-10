@@ -174,9 +174,10 @@ async def test_roborock_dock_trip_waits_for_cleaning_sensor(
 
 async def test_heavy_mode_sends_per_room_segment_command(
     hass: HomeAssistant,
-    entry: MockConfigEntry,
+    roborock_entry: MockConfigEntry,
     vacuum_calls: list[ServiceCall],
 ) -> None:
+    entry = roborock_entry
     await hass.services.async_call(
         "switch",
         "turn_on",
@@ -193,13 +194,22 @@ async def test_heavy_mode_sends_per_room_segment_command(
         DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
     )
 
-    # clean_area cannot carry per-room parameters, so heavy mode skips it.
+    # clean_area cannot carry per-room parameters, and Roborock accepts a
+    # single object in app_segment_clean params, so heavy mode dispatches one
+    # pass-count batch at a time and advances once the first batch finishes.
     assert [c.service for c in vacuum_calls] == ["send_command"]
-    params = vacuum_calls[0].data["params"]
-    assert params == [
-        {"segments": [16], "repeat": 2},
-        {"segments": [17], "repeat": 3},
-    ]
+    assert vacuum_calls[0].data["params"] == [{"segments": [16], "repeat": 2}]
+
+    hass.states.async_set(VACUUM, "cleaning")
+    hass.states.async_set(TASK_SENSOR, "on")
+    await hass.async_block_till_done()
+
+    hass.states.async_set(VACUUM, "returning")
+    hass.states.async_set(TASK_SENSOR, "off")
+    await hass.async_block_till_done()
+
+    assert [c.service for c in vacuum_calls] == ["send_command", "send_command"]
+    assert vacuum_calls[1].data["params"] == [{"segments": [17], "repeat": 3}]
 
 
 async def test_service_for_unknown_vacuum_raises(

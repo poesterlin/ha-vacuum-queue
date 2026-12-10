@@ -23,8 +23,10 @@ Vacuum Queue actually dispatched. This prevents an observed room from being
 checked off before it was part of a successful cleaning command.
 
 - **Tracker mapped value:** updates the observed location. Leaving the current
-  dispatched room completes exactly that room; entering a later room in the
-  issued command proves that the earlier assignment advanced.
+  dispatched room (after the tracker has observed the vacuum in it) completes
+  that room and advances to the next room in the issued command. Driving through
+  a later queued room (such as a hallway) on the way to the current room does
+  not complete either room.
 - **Tracker `unknown` or `unavailable`:** pauses completion decisions and keeps
   the last assignment. Movement is reconciled when a mapped value returns.
 - **Vacuum `cleaning`:** allows debounced replacement of a changed room list.
@@ -61,14 +63,19 @@ makes every selected room run its heavy profile; off, rooms run a single pass.
 The switch is persisted, so it also survives a restart.
 
 Normal mode keeps using `vacuum.clean_area`. Heavy mode always dispatches
-`app_segment_clean`, because `clean_area` has no per-room parameters, and sends
-one list entry per run of rooms sharing a pass count:
+`app_segment_clean`, because `clean_area` has no per-room parameters. Because
+Roborock's `app_segment_clean` only supports a single `{segments, repeat}`
+object per command, rooms with different pass counts are dispatched one
+consecutive pass-count batch at a time:
 
 ```yaml
 params:
   - {segments: [16], repeat: 2}
-  - {segments: [17], repeat: 1}
 ```
+
+Once a batch completes (either by leaving the batch's last room or when
+Roborock's **Cleaning** task sensor turns off on return), the next pass-count
+batch is dispatched automatically.
 
 `app_segment_clean` accepts only integer `segments` and `repeat`; Roborock
 vacuums reject string IDs and any additional keys such as suction, so heavy mode

@@ -147,6 +147,7 @@ class VacuumQueueCoordinator:
         self._task_sensor: str | None = None
         self._task_sensor_unsub: Callable[[], None] | None = None
         self._dock_timer: asyncio.Task[None] | None = None
+        self._batch_task_seen = False
 
     async def async_initialize(self) -> None:
         """Restore persisted queue state and begin observing HA state."""
@@ -675,6 +676,14 @@ class VacuumQueueCoordinator:
             )
         if old_observed != self._state.observed_area:
             self._notify()
+        if self._state.is_active and (
+            change.completed_area is not None
+            or (
+                change.new_area is not None
+                and change.new_area in self._state.issued_areas
+            )
+        ):
+            self._batch_task_seen = True
         if change.completed_area is not None:
             self._schedule_save()
         if self._state.observed_area is None:
@@ -723,6 +732,7 @@ class VacuumQueueCoordinator:
             self._cancel_dock_timer()
             self._cancel_resend()
             self._resend_failures = 0
+            self._batch_task_seen = False
             self._schedule_save()
             self._notify()
             return
@@ -821,9 +831,19 @@ class VacuumQueueCoordinator:
     def _dock_trip_started(self) -> None:
         in_progress = self._task_in_progress()
         if in_progress is False:
-            self._finish_dock_trip(f"task sensor {self._task_sensor} is off")
+            if self._state.has_next_batch and self._batch_task_seen:
+                self._schedule_next_batch(
+                    f"task sensor {self._task_sensor} is off"
+                )
+            else:
+                self._finish_dock_trip(
+                    f"task sensor {self._task_sensor} is off"
+                )
             return
         if in_progress is None:
+            if self._state.has_next_batch and not self._state.issued_areas:
+                self._schedule_next_batch("batch completed before return")
+                return
             LOGGER.debug(
                 "[%s] Dock trip: task state unknown, ending the run if the "
                 "vacuum is still at the dock in %ss",
@@ -832,6 +852,7 @@ class VacuumQueueCoordinator:
             )
             self._schedule_dock_timer()
         else:
+            self._batch_task_seen = True
             LOGGER.debug(
                 "[%s] Dock trip: %s reports the task still running; keeping "
                 "the queue until it turns off",
@@ -839,6 +860,52 @@ class VacuumQueueCoordinator:
                 self._task_sensor,
             )
         self._notify()
+
+    def _schedule_next_batch(self, reason: str) -> None:
+        """Advance to the next heavy-mode pass batch without blocking events."""
+        if self._unloading or not self._state.has_next_batch:
+            return
+        self._cancel_dock_timer()
+        self._cancel_resend()
+        LOGGER.debug(
+            "[%s] Scheduling next heavy-mode batch (%s); %s",
+            self.vacuum_entity_id,
+            reason,
+            self._dbg,
+        )
+        task = asyncio.create_task(
+            self._async_advance_batch(reason),
+            name=f"vacuum_queue_next_batch_{self.entry_id}",
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _async_advance_batch(self, reason: str) -> None:
+        try:
+            async with self._operation_lock:
+                if self._unloading or not self._state.has_next_batch:
+                    return
+                await self._async_cancel_resend()
+                self._cancel_dock_timer()
+                request = self._state.complete_issued_batch(
+                    completed_at=time.time()
+                )
+                if request is None:
+                    return
+                LOGGER.debug(
+                    "[%s] Advancing to next heavy-mode batch (%s): %s; %s",
+                    self.vacuum_entity_id,
+                    reason,
+                    list(request.areas),
+                    self._dbg,
+                )
+                await self._execute_dispatch(request)
+                self._schedule_save()
+                self._notify()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("Failed to dispatch the next heavy-mode batch")
 
     def _finish_dock_trip(self, reason: str) -> None:
         if not self._state.finish_dock_trip():
@@ -852,6 +919,7 @@ class VacuumQueueCoordinator:
         self._cancel_dock_timer()
         self._cancel_resend()
         self._resend_failures = 0
+        self._batch_task_seen = False
         self._schedule_save()
         self._notify()
 
@@ -906,11 +974,20 @@ class VacuumQueueCoordinator:
             new_state.state if new_state else None,
             self._state.is_dock_trip,
         )
+        in_progress = self._task_in_progress()
+        if in_progress is True and self._state.is_active:
+            self._batch_task_seen = True
         if not self._state.is_dock_trip:
             return
-        in_progress = self._task_in_progress()
         if in_progress is False:
-            self._finish_dock_trip(f"task sensor {self._task_sensor} turned off")
+            if self._state.has_next_batch and self._batch_task_seen:
+                self._schedule_next_batch(
+                    f"task sensor {self._task_sensor} turned off"
+                )
+            else:
+                self._finish_dock_trip(
+                    f"task sensor {self._task_sensor} turned off"
+                )
         elif in_progress is True:
             self._cancel_dock_timer()
         else:
@@ -949,6 +1026,7 @@ class VacuumQueueCoordinator:
             blocking=True,
         )
         self._state.request_return()
+        self._batch_task_seen = False
         # Some vacuums do not emit a state change when asked to return while
         # already docked/returning.  Do not leave stale armed rooms forever.
         if self._state.activity in HOME_ACTIVITIES:
@@ -982,7 +1060,7 @@ class VacuumQueueCoordinator:
             return
         observed_before_dispatch = self._state.observed_area
         try:
-            await self._clean_areas(list(request.areas))
+            dispatched = await self._clean_areas(list(request.areas))
         except Exception as err:
             LOGGER.debug(
                 "[%s] Dispatch %s failed: %s: %s",
@@ -995,9 +1073,16 @@ class VacuumQueueCoordinator:
             if self._resend_task is not asyncio.current_task():
                 self._schedule_failed_retry()
             raise
-        self._state.dispatch_succeeded(request)
+        batch_split = len(dispatched) < len(request.areas)
+        self._state.dispatch_succeeded(
+            request, issued_areas=dispatched, batch_split=batch_split
+        )
+        self._batch_task_seen = (
+            self._task_in_progress() is True
+            or self._state.observed_area in dispatched
+        )
         if (
-            observed_before_dispatch in request.areas
+            observed_before_dispatch in dispatched
             and self._state.observed_area is not None
             and self._state.observed_area != observed_before_dispatch
         ):
@@ -1029,7 +1114,7 @@ class VacuumQueueCoordinator:
                 self._schedule_failed_retry()
                 raise
 
-    async def _clean_areas(self, areas: list[str]) -> None:
+    async def _clean_areas(self, areas: list[str]) -> tuple[str, ...]:
         # ``vacuum.clean_area`` cannot express per-room passes, so heavy mode
         # always uses the segment command.  Normal mode keeps the native
         # service as its fast path.
@@ -1046,7 +1131,7 @@ class VacuumQueueCoordinator:
                     {"entity_id": self.vacuum_entity_id, "cleaning_area_id": areas},
                     blocking=True,
                 )
-                return
+                return tuple(areas)
             except HomeAssistantError as err:
                 LOGGER.warning("clean_area failed for %s: %s", areas, err)
 
@@ -1099,12 +1184,14 @@ class VacuumQueueCoordinator:
                 + ", ".join(missing)
                 + (" (required in heavy mode)" if self._heavy_mode else "")
             )
-        params = self._segment_clean_params(areas, segments_by_area)
+        batch_areas, params = self._segment_clean_batch(areas, segments_by_area)
         LOGGER.debug(
-            "[%s] Calling vacuum.send_command app_segment_clean (heavy mode %s) "
-            "params=%s",
+            "[%s] Calling vacuum.send_command app_segment_clean (heavy mode %s, "
+            "batch %s of %s) params=%s",
             self.vacuum_entity_id,
             "on" if self._heavy_mode else "off",
+            list(batch_areas),
+            areas,
             params,
         )
         await self.hass.services.async_call(
@@ -1117,29 +1204,39 @@ class VacuumQueueCoordinator:
             },
             blocking=True,
         )
+        return batch_areas
 
-    def _segment_clean_params(
+    def _segment_clean_batch(
         self, areas: list[str], segments_by_area: Mapping[str, list[int]]
-    ) -> list[dict[str, Any]]:
-        """Build app_segment_clean entries grouped by consecutive pass count.
+    ) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
+        """Build one single-entry app_segment_clean command for the next batch.
 
-        ``app_segment_clean`` accepts only integer ``segments`` and ``repeat``;
-        anything else (including suction) is rejected by the vacuum.  Normal
-        mode produces exactly one entry, as before.  Heavy mode splits the
-        rooms into runs of equal pass count, so each room keeps its own profile
-        while the command stays ordered.
+        Roborock's ``app_segment_clean`` protocol accepts a single
+        ``{"segments": [...], "repeat": N}`` object in ``params``; extra list
+        entries with different repeat counts are ignored by many firmwares.
+        Normal mode sends every room with ``repeat: 1``.  Heavy mode takes the
+        longest leading run of rooms sharing the same pass count and lets the
+        coordinator dispatch the next batch once that batch finishes.
         """
-        params: list[dict[str, Any]] = []
-        repeat: int | None = None
+        if not self._heavy_mode:
+            segments = list(
+                dict.fromkeys(
+                    seg for area_id in areas for seg in segments_by_area[area_id]
+                )
+            )
+            return tuple(areas), [{"segments": segments, "repeat": 1}]
+
+        passes = self.room_heavy_passes(areas[0])
+        batch: list[str] = []
+        segments: list[int] = []
         for area_id in areas:
-            passes = self.room_heavy_passes(area_id) if self._heavy_mode else 1
-            if passes != repeat:
-                params.append({"segments": [], "repeat": passes})
-                repeat = passes
-            params[-1]["segments"].extend(segments_by_area[area_id])
-        for entry in params:
-            entry["segments"] = list(dict.fromkeys(entry["segments"]))
-        return params
+            if self.room_heavy_passes(area_id) != passes:
+                break
+            batch.append(area_id)
+            segments.extend(segments_by_area[area_id])
+        return tuple(batch), [
+            {"segments": list(dict.fromkeys(segments)), "repeat": passes}
+        ]
 
     async def _pause(self) -> None:
         LOGGER.debug("[%s] Calling vacuum.pause", self.vacuum_entity_id)
@@ -1244,7 +1341,9 @@ class VacuumQueueCoordinator:
                         self._dbg,
                     )
                     return
-                if self._state.activity in HOME_ACTIVITIES:
+                if self._state.activity in HOME_ACTIVITIES and (
+                    not retry or self._state.is_dock_trip
+                ):
                     LOGGER.debug(
                         "[%s] Delayed %s dropped: vacuum is %r",
                         self.vacuum_entity_id,

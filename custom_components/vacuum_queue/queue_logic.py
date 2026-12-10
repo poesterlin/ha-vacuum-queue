@@ -98,6 +98,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = False
         self._dock_trip = False
+        self._batch_split = False
         self._resend_pending = False
         self._safe_boundary_id: int | None = None
         self._dispatch_generation = 0
@@ -191,6 +192,20 @@ class QueueState:
         return self._dock_trip
 
     @property
+    def is_batch_split(self) -> bool:
+        """Whether the active dispatch only sent a leading heavy-pass batch."""
+        return self._batch_split
+
+    @property
+    def has_next_batch(self) -> bool:
+        """Whether armed rooms are waiting behind a split heavy-mode batch."""
+        return (
+            self._run_active
+            and self._batch_split
+            and bool(self._selected - set(self._issued_areas))
+        )
+
+    @property
     def safe_boundary_id(self) -> int | None:
         """Return the latest confirmed room-boundary token, if any."""
         return self._safe_boundary_id
@@ -236,6 +251,7 @@ class QueueState:
             "active": self._run_active,
             "return_requested": self._return_requested,
             "dock_trip": self._dock_trip,
+            "batch_split": self._batch_split,
             "activity": self._activity,
             "observed": self._observed_area,
             "mapped": self._mapped_area,
@@ -290,6 +306,7 @@ class QueueState:
         self._mapped_area = self._observed_area
         self._return_requested = False
         self._dock_trip = False
+        self._batch_split = False
         self._resend_pending = False
         self._safe_boundary_id = None
         self._dispatch_generation += 1
@@ -311,7 +328,13 @@ class QueueState:
             areas, self._revision, self._dispatch_generation, reason
         )
 
-    def dispatch_succeeded(self, request: DispatchRequest) -> None:
+    def dispatch_succeeded(
+        self,
+        request: DispatchRequest,
+        *,
+        issued_areas: Iterable[str] | None = None,
+        batch_split: bool = False,
+    ) -> None:
         """Record a successfully accepted native or fallback command."""
         if (
             request.generation != self._dispatch_generation
@@ -329,22 +352,15 @@ class QueueState:
             )
             return
 
-        self._issued_areas = tuple(request.areas)
+        self._issued_areas = (
+            tuple(issued_areas)
+            if issued_areas is not None
+            else tuple(request.areas)
+        )
+        self._batch_split = bool(batch_split)
+        self._dock_trip = False
 
-        if (
-            self._observed_area in self._issued_areas
-            and self._observed_area in self._selected
-        ):
-            self._in_flight_area = self._observed_area
-        else:
-            self._in_flight_area = next(
-                (
-                    area_id
-                    for area_id in request.areas
-                    if area_id in self._selected
-                ),
-                None,
-            )
+        self._in_flight_area = self._next_issued_area()
 
         self._safe_boundary_id = None
         # A queue mutation can occur while the blocking service call is in
@@ -368,6 +384,7 @@ class QueueState:
             _LOGGER.debug("Start command failed; the run is not active")
             self._run_active = False
             self._return_requested = False
+            self._batch_split = False
             self._issued_areas = ()
             self._in_flight_area = None
             self._resend_pending = False
@@ -471,13 +488,8 @@ class QueueState:
         previous_assigned_area = assigned_area
         left_assigned_area = bool(
             assigned_area
-            and (
-                (
-                    assigned_area == old_mapped_area
-                    and old_mapped_area != new_area
-                )
-                or self._advanced_past(assigned_area, new_area)
-            )
+            and assigned_area == old_mapped_area
+            and old_mapped_area != new_area
         )
         if left_assigned_area and assigned_area is not None:
             completed_area = self._complete_room(
@@ -502,13 +514,17 @@ class QueueState:
                 new_area,
             )
 
-        if new_area in self._issued_areas and new_area in self._selected:
+        if completed_area is not None:
+            # Advance along the dispatched order so driving through a queued
+            # hallway on the way to an earlier room does not latch onto the
+            # hallway and complete it upon leaving.
+            self._in_flight_area = self._next_issued_area()
+        elif (
+            self._in_flight_area is None
+            and new_area in self._issued_areas
+            and new_area in self._selected
+        ):
             self._in_flight_area = new_area
-        elif completed_area is not None:
-            # The old assignment was positively observed to be left.  If the
-            # new location is not another issued room, there is no in-flight
-            # assignment until a replacement succeeds.
-            self._in_flight_area = None
 
         assignment_changed = self._in_flight_area != previous_assigned_area
         if completed_area is not None:
@@ -556,7 +572,7 @@ class QueueState:
         self._issued_areas = tuple(
             issued for issued in self._issued_areas if issued != area_id
         )
-        self._in_flight_area = new_area
+        self._in_flight_area = self._next_issued_area()
         self._last_cleaned[area_id] = completed_at
         self._safe_boundary_id = (
             0 if self._safe_boundary_id is None else self._safe_boundary_id + 1
@@ -632,6 +648,27 @@ class QueueState:
         self.arrive_home()
         return True
 
+    def complete_issued_batch(
+        self, *, completed_at: float | None = None
+    ) -> DispatchRequest | None:
+        """Complete a finished heavy-mode batch and plan the remaining rooms."""
+        if not self.has_next_batch:
+            return None
+        timestamp = completed_at if completed_at is not None else time.time()
+        for area_id in tuple(self._issued_areas):
+            if area_id in self._selected and area_id not in self._completed:
+                self._completed.add(area_id)
+                self._selected.remove(area_id)
+                self._last_cleaned[area_id] = timestamp
+        self._issued_areas = ()
+        self._in_flight_area = None
+        self._dock_trip = False
+        self._batch_split = False
+        self._safe_boundary_id = None
+        self._resend_pending = True
+        self._revision += 1
+        return self.prepare_dispatch("next_batch")
+
     def finish_dock_trip(self) -> bool:
         """End a run whose dock trip turned out to be the end of the task."""
         if not self._dock_trip:
@@ -683,6 +720,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = True
         self._dock_trip = False
+        self._batch_split = False
         self._resend_pending = False
         self._safe_boundary_id = None
         self._dispatch_generation += 1
@@ -696,6 +734,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = True
         self._dock_trip = False
+        self._batch_split = False
         self._resend_pending = False
         self._safe_boundary_id = None
         self._dispatch_generation += 1
@@ -725,6 +764,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = False
         self._dock_trip = False
+        self._batch_split = False
         self._resend_pending = False
 
     def _complete_room(self, area_id: str, *, completed_at: float) -> str | None:
@@ -743,22 +783,23 @@ class QueueState:
         self._revision += 1
         return area_id
 
-    def _advanced_past(self, assigned_area: str, new_area: str) -> bool:
-        """Whether the tracker reached a later room in the issued command."""
-        if (
-            assigned_area not in self._issued_areas
-            or new_area not in self._issued_areas
-            or new_area not in self._selected
-        ):
-            return False
-        return self._issued_areas.index(new_area) > self._issued_areas.index(
-            assigned_area
+    def _next_issued_area(self) -> str | None:
+        """Return the first room in the issued command that is still armed."""
+        return next(
+            (
+                area_id
+                for area_id in self._issued_areas
+                if area_id in self._selected
+            ),
+            None,
         )
 
     def _replacement_is_current(self) -> bool:
         """Whether the unissued command tail already matches room intent."""
         desired = tuple(self.remaining_areas(preserve_in_flight=True))
         current = self._issued_areas
+        if self._batch_split and current:
+            return desired[: len(current)] == current
         return desired == current
 
     def _room_order(self, area_id: str) -> int:
