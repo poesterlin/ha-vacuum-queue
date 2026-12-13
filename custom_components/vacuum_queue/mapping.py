@@ -108,3 +108,41 @@ def find_task_sensor(hass: HomeAssistant, vacuum_entity_id: str) -> str | None:
         ).startswith(f"{_TASK_SENSOR_KEY}_"):
             return entry.entity_id
     return None
+
+
+# Roborock entities whose values tell what the robot actually did or how it is
+# set up, logged at dispatch, on activity changes and when a run ends.  The
+# vacuum's own segment/pass settings can override ``app_segment_clean``'s
+# ``repeat`` (custom per-room mode, SmartPlan), which only these reveal.
+_DIAGNOSTIC_KEYS = (
+    ("sensor", "status"),
+    ("sensor", "cleaning_time"),
+    ("sensor", "cleaning_area"),
+    ("sensor", "clean_percent"),
+    ("select", "cleaning_mode"),
+    ("select", "mop_mode"),
+    ("select", "mop_intensity"),
+    ("select", "water_flow"),
+    ("select", "cleaning_route"),
+)
+
+
+def find_diagnostic_entities(
+    hass: HomeAssistant, vacuum_entity_id: str
+) -> dict[str, str]:
+    """Return {translation key: entity ID} of the vacuum device's report entities."""
+    registry = er.async_get(hass)
+    vacuum = registry.async_get(vacuum_entity_id)
+    if vacuum is None or vacuum.device_id is None:
+        return {}
+    wanted = set(_DIAGNOSTIC_KEYS)
+    found: dict[str, str] = {}
+    for entry in er.async_entries_for_device(registry, vacuum.device_id):
+        if entry.disabled_by is not None:
+            continue
+        key = (entry.domain, entry.translation_key)
+        if key in wanted and entry.translation_key not in found:
+            found[entry.translation_key] = entry.entity_id
+    return {
+        name: found[name] for _, name in _DIAGNOSTIC_KEYS if name in found
+    }

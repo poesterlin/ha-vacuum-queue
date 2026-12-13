@@ -26,7 +26,12 @@ from .const import (
     RESEND_DEBOUNCE_SECONDS,
     VACUUM_RETURN_TO_BASE,
 )
-from .mapping import DerivedMapping, async_derive_mapping, find_task_sensor
+from .mapping import (
+    DerivedMapping,
+    async_derive_mapping,
+    find_diagnostic_entities,
+    find_task_sensor,
+)
 from .queue_logic import (
     HOME_ACTIVITIES,
     DispatchRequest,
@@ -62,6 +67,31 @@ class _LazyState:
             else None
         )
         return " ".join(f"{key}={value!r}" for key, value in snapshot.items())
+
+
+class _LazyRobotReport:
+    """Format the vacuum's own report entities only when a record is emitted."""
+
+    __slots__ = ("_coordinator",)
+
+    def __init__(self, coordinator: VacuumQueueCoordinator) -> None:
+        self._coordinator = coordinator
+
+    def __str__(self) -> str:
+        coordinator = self._coordinator
+        hass = coordinator.hass
+        parts: list[str] = []
+        vacuum = hass.states.get(coordinator.vacuum_entity_id)
+        if vacuum is not None:
+            parts.append(f"fan_speed={vacuum.attributes.get('fan_speed')!r}")
+        for key, entity_id in coordinator._diagnostic_entities.items():
+            state = hass.states.get(entity_id)
+            if state is None:
+                continue
+            unit = state.attributes.get("unit_of_measurement")
+            value = f"{state.state} {unit}" if unit else state.state
+            parts.append(f"{key}={value!r}")
+        return " ".join(parts) or "no report entities"
 
 
 def _segment_id(value: Any, area_id: str) -> int:
@@ -145,6 +175,7 @@ class VacuumQueueCoordinator:
         self._resend_boundary_id: int | None = None
         self._resend_failures = 0
         self._task_sensor: str | None = None
+        self._diagnostic_entities: dict[str, str] = {}
         self._task_sensor_unsub: Callable[[], None] | None = None
         self._dock_timer: asyncio.Task[None] | None = None
         self._batch_task_seen = False
@@ -166,6 +197,7 @@ class VacuumQueueCoordinator:
             last_cleaned = {}
         self._state.restore(selected, last_cleaned)
         self._heavy_mode = data.get("heavy_mode") is True
+        self._apply_pass_plan()
         LOGGER.debug(
             "[%s] Restored store: switches_on=%s heavy_mode=%r last_cleaned=%s "
             "-> selected=%s",
@@ -266,6 +298,11 @@ class VacuumQueueCoordinator:
         return _LazyState(self)
 
     @property
+    def _robot(self) -> _LazyRobotReport:
+        """Lazy robot report (fan speed, status, time, area, mop settings)."""
+        return _LazyRobotReport(self)
+
+    @property
     def room_ids(self) -> tuple[str, ...]:
         """Return configured areas in configuration order."""
         return self._state.room_ids
@@ -303,6 +340,7 @@ class VacuumQueueCoordinator:
         return {
             "queued_areas": self._state.remaining_areas(preserve_in_flight=True),
             "issued_areas": list(self._state.issued_areas),
+            "next_pass_areas": sorted(self._state.repeat_pending_areas),
             "vacuum_activity": self._state.activity,
             "resend_pending": self._state.resend_pending,
             "heavy_mode": self._heavy_mode,
@@ -334,6 +372,15 @@ class VacuumQueueCoordinator:
     def heavy_mode(self) -> bool:
         """Whether selected rooms currently use their heavy profiles."""
         return self._heavy_mode
+
+    def _apply_pass_plan(self) -> bool:
+        """Give each room its heavy pass count in heavy mode, otherwise 1."""
+        return self._state.set_pass_plan(
+            {
+                area_id: self.room_heavy_passes(area_id) if self._heavy_mode else 1
+                for area_id in self._rooms_by_area
+            }
+        )
 
     def room_heavy_passes(self, area_id: str) -> int:
         """Return the configured heavy pass count of a room."""
@@ -516,25 +563,16 @@ class VacuumQueueCoordinator:
                 return
             self._heavy_mode = enabled
             self._schedule_save()
-            if self._state.mark_command_changed():
-                # The room list is unchanged, so the queue state machine
-                # cannot detect this edit; replace the running command once
-                # the debounce window closes.
-                LOGGER.debug(
-                    "[%s] Heavy mode changed during a run; replacing the "
-                    "command in %ss",
-                    self.vacuum_entity_id,
-                    RESEND_DEBOUNCE_SECONDS,
-                )
-                self._schedule_resend(
-                    retry=True, delay=RESEND_DEBOUNCE_SECONDS
-                )
-            else:
-                LOGGER.debug(
-                    "[%s] Heavy mode stored; applies to the next Start "
-                    "(no active run with armed rooms)",
-                    self.vacuum_entity_id,
-                )
+            # Passes are separate commands, so the running command stays
+            # valid; only the number of rounds still to come changes.
+            self._apply_pass_plan()
+            LOGGER.debug(
+                "[%s] Heavy mode %s; pass plan updated%s; %s",
+                self.vacuum_entity_id,
+                "on" if enabled else "off",
+                "" if self._state.is_active else " for the next Start",
+                self._dbg,
+            )
             self._notify()
 
     @_tracked_action
@@ -714,11 +752,12 @@ class VacuumQueueCoordinator:
         arrived_home = self._state.update_activity(activity)
         if activity != old_activity:
             LOGGER.debug(
-                "[%s] Vacuum activity %r -> %r; home flush=%s",
+                "[%s] Vacuum activity %r -> %r; home flush=%s; robot: %s",
                 self.vacuum_entity_id,
                 old_activity,
                 activity,
                 arrived_home,
+                self._robot,
             )
         if arrived_home and selected_before:
             LOGGER.debug(
@@ -782,6 +821,18 @@ class VacuumQueueCoordinator:
 
     def _refresh_task_sensor(self) -> None:
         """Find and follow the vacuum's task-in-progress sensor."""
+        try:
+            diagnostics = find_diagnostic_entities(self.hass, self.vacuum_entity_id)
+        except Exception:  # Registry quirks must never block setup.
+            LOGGER.debug("Report entity lookup failed", exc_info=True)
+            diagnostics = {}
+        if diagnostics != self._diagnostic_entities:
+            self._diagnostic_entities = diagnostics
+            LOGGER.debug(
+                "[%s] Logging robot report entities %s",
+                self.vacuum_entity_id,
+                diagnostics,
+            )
         try:
             sensor = find_task_sensor(self.hass, self.vacuum_entity_id)
         except Exception:  # Registry quirks must never block setup.
@@ -868,7 +919,7 @@ class VacuumQueueCoordinator:
         self._cancel_dock_timer()
         self._cancel_resend()
         LOGGER.debug(
-            "[%s] Scheduling next heavy-mode batch (%s); %s",
+            "[%s] Scheduling next heavy-mode pass round (%s); %s",
             self.vacuum_entity_id,
             reason,
             self._dbg,
@@ -893,10 +944,11 @@ class VacuumQueueCoordinator:
                 if request is None:
                     return
                 LOGGER.debug(
-                    "[%s] Advancing to next heavy-mode batch (%s): %s; %s",
+                    "[%s] Advancing to next heavy-mode pass round (%s): %s; robot: %s; %s",
                     self.vacuum_entity_id,
                     reason,
                     list(request.areas),
+                    self._robot,
                     self._dbg,
                 )
                 await self._execute_dispatch(request)
@@ -905,15 +957,16 @@ class VacuumQueueCoordinator:
         except asyncio.CancelledError:
             raise
         except Exception:
-            LOGGER.exception("Failed to dispatch the next heavy-mode batch")
+            LOGGER.exception("Failed to dispatch the next heavy-mode pass round")
 
     def _finish_dock_trip(self, reason: str) -> None:
         if not self._state.finish_dock_trip():
             return
         LOGGER.debug(
-            "[%s] Dock trip ended the run (%s); %s",
+            "[%s] Dock trip ended the run (%s); robot: %s; %s",
             self.vacuum_entity_id,
             reason,
+            self._robot,
             self._dbg,
         )
         self._cancel_dock_timer()
@@ -956,9 +1009,11 @@ class VacuumQueueCoordinator:
                     self._task_sensor,
                 )
                 return
-            self._finish_dock_trip(
-                f"still at the dock after {DOCK_TRIP_GRACE_SECONDS}s"
-            )
+            reason = f"still at the dock after {DOCK_TRIP_GRACE_SECONDS}s"
+            if self._state.has_next_batch and self._batch_task_seen:
+                self._schedule_next_batch(reason)
+            else:
+                self._finish_dock_trip(reason)
 
     @callback
     def _async_task_sensor_changed(self, event: Event) -> None:
@@ -967,12 +1022,13 @@ class VacuumQueueCoordinator:
         new_state = event.data.get("new_state")
         old_state = event.data.get("old_state")
         LOGGER.debug(
-            "[%s] Task sensor %s %r -> %r (dock trip=%s)",
+            "[%s] Task sensor %s %r -> %r (dock trip=%s); robot: %s",
             self.vacuum_entity_id,
             self._task_sensor,
             old_state.state if old_state else None,
             new_state.state if new_state else None,
             self._state.is_dock_trip,
+            self._robot,
         )
         in_progress = self._task_in_progress()
         if in_progress is True and self._state.is_active:
@@ -1100,9 +1156,10 @@ class VacuumQueueCoordinator:
                 acknowledged,
             )
         LOGGER.debug(
-            "[%s] Dispatch %s accepted; %s",
+            "[%s] Dispatch %s accepted; robot: %s; %s",
             self.vacuum_entity_id,
             request.reason,
+            self._robot,
             self._dbg,
         )
         self._resend_failures = 0
@@ -1115,25 +1172,25 @@ class VacuumQueueCoordinator:
                 raise
 
     async def _clean_areas(self, areas: list[str]) -> tuple[str, ...]:
-        # ``vacuum.clean_area`` cannot express per-room passes, so heavy mode
-        # always uses the segment command.  Normal mode keeps the native
-        # service as its fast path.
-        if not self._heavy_mode:
-            LOGGER.debug(
-                "[%s] Calling vacuum.clean_area cleaning_area_id=%s",
-                self.vacuum_entity_id,
-                areas,
+        # Heavy mode runs each pass as its own command (see QueueState), so
+        # every command is a single pass and the native service is the fast
+        # path in both modes.
+        LOGGER.debug(
+            "[%s] Calling vacuum.clean_area cleaning_area_id=%s (heavy mode %s)",
+            self.vacuum_entity_id,
+            areas,
+            "on" if self._heavy_mode else "off",
+        )
+        try:
+            await self.hass.services.async_call(
+                "vacuum",
+                "clean_area",
+                {"entity_id": self.vacuum_entity_id, "cleaning_area_id": areas},
+                blocking=True,
             )
-            try:
-                await self.hass.services.async_call(
-                    "vacuum",
-                    "clean_area",
-                    {"entity_id": self.vacuum_entity_id, "cleaning_area_id": areas},
-                    blocking=True,
-                )
-                return tuple(areas)
-            except HomeAssistantError as err:
-                LOGGER.warning("clean_area failed for %s: %s", areas, err)
+            return tuple(areas)
+        except HomeAssistantError as err:
+            LOGGER.warning("clean_area failed for %s: %s", areas, err)
 
         segments_by_area: dict[str, list[int]] = {}
         for area_id in areas:
@@ -1182,16 +1239,22 @@ class VacuumQueueCoordinator:
             raise HomeAssistantError(
                 "vacuum.clean_area failed and fallback segments are missing for "
                 + ", ".join(missing)
-                + (" (required in heavy mode)" if self._heavy_mode else "")
             )
-        batch_areas, params = self._segment_clean_batch(areas, segments_by_area)
+        # Some Roborock setups ignore ``repeat`` (seen on a Qrevo Curv), so
+        # passes are never folded into it.
+        params = [
+            {
+                "segments": list(
+                    dict.fromkeys(
+                        seg for area_id in areas for seg in segments_by_area[area_id]
+                    )
+                ),
+                "repeat": 1,
+            }
+        ]
         LOGGER.debug(
-            "[%s] Calling vacuum.send_command app_segment_clean (heavy mode %s, "
-            "batch %s of %s) params=%s",
+            "[%s] Calling vacuum.send_command app_segment_clean params=%s",
             self.vacuum_entity_id,
-            "on" if self._heavy_mode else "off",
-            list(batch_areas),
-            areas,
             params,
         )
         await self.hass.services.async_call(
@@ -1204,39 +1267,7 @@ class VacuumQueueCoordinator:
             },
             blocking=True,
         )
-        return batch_areas
-
-    def _segment_clean_batch(
-        self, areas: list[str], segments_by_area: Mapping[str, list[int]]
-    ) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
-        """Build one single-entry app_segment_clean command for the next batch.
-
-        Roborock's ``app_segment_clean`` protocol accepts a single
-        ``{"segments": [...], "repeat": N}`` object in ``params``; extra list
-        entries with different repeat counts are ignored by many firmwares.
-        Normal mode sends every room with ``repeat: 1``.  Heavy mode takes the
-        longest leading run of rooms sharing the same pass count and lets the
-        coordinator dispatch the next batch once that batch finishes.
-        """
-        if not self._heavy_mode:
-            segments = list(
-                dict.fromkeys(
-                    seg for area_id in areas for seg in segments_by_area[area_id]
-                )
-            )
-            return tuple(areas), [{"segments": segments, "repeat": 1}]
-
-        passes = self.room_heavy_passes(areas[0])
-        batch: list[str] = []
-        segments: list[int] = []
-        for area_id in areas:
-            if self.room_heavy_passes(area_id) != passes:
-                break
-            batch.append(area_id)
-            segments.extend(segments_by_area[area_id])
-        return tuple(batch), [
-            {"segments": list(dict.fromkeys(segments)), "repeat": passes}
-        ]
+        return tuple(areas)
 
     async def _pause(self) -> None:
         LOGGER.debug("[%s] Calling vacuum.pause", self.vacuum_entity_id)

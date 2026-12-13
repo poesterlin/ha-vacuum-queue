@@ -62,29 +62,19 @@ the second options page. The **Heavy mode** switch on the Vacuum Queue device
 makes every selected room run its heavy profile; off, rooms run a single pass.
 The switch is persisted, so it also survives a restart.
 
-Normal mode keeps using `vacuum.clean_area`. Heavy mode always dispatches
-`app_segment_clean`, because `clean_area` has no per-room parameters. Because
-Roborock's `app_segment_clean` only supports a single `{segments, repeat}`
-object per command, rooms with different pass counts are dispatched one
-consecutive pass-count batch at a time:
+Each pass is its own cleaning task. Roborock's `app_segment_clean` has a
+`repeat` field, but at least a Qrevo Curv ignores it and cleans once, so heavy
+mode never relies on it. Every command is a single pass (`vacuum.clean_area`,
+or `app_segment_clean` with `repeat: 1` when that fails). When a room finishes a
+pass and still owes another, it stays armed but is left out of the running
+command. Once the vacuum ends its task (Roborock's **Cleaning** task sensor
+turns off, or, without that sensor, the vacuum stays at the dock for the grace
+period), the rooms that owe a pass are sent again as the next round. So with
+Küche at 2 passes and Flur at 1, the vacuum cleans Küche and Flur, returns to
+the dock, then cleans Küche again.
 
-```yaml
-params:
-  - {segments: [16], repeat: 2}
-```
-
-Once a batch completes (either by leaving the batch's last room or when
-Roborock's **Cleaning** task sensor turns off on return), the next pass-count
-batch is dispatched automatically.
-
-`app_segment_clean` accepts only integer `segments` and `repeat`; Roborock
-vacuums reject string IDs and any additional keys such as suction, so heavy mode
-leaves the fan speed at the vacuum's current setting. Segment IDs derived from
-the vacuum may look like `0_3` (map flag + room); only the room ID is sent.
-Heavy rooms therefore need segment IDs, from the vacuum's own mapping or the
-fallback field (the mapping page only appears when the vacuum cannot derive
-it). Toggling Heavy mode during a run replaces the remaining command after the
-usual resend debounce.
+Toggling Heavy mode during a run sends nothing; it only changes how many rounds
+follow. Turning it off finishes rooms that were only waiting for another pass.
 
 ## Debugging
 
@@ -93,7 +83,14 @@ services → Vacuum Queue). Every decision is logged with a snapshot of the queu
 state: dispatched commands (including heavy-mode `app_segment_clean` params),
 why Start or Skip did nothing, dock trips, and what was saved or restored. The
 action buttons also expose `queued_areas`, `issued_areas`, `vacuum_activity`,
-`resend_pending`, `dock_trip` and `task_sensor` as attributes.
+`next_pass_areas`, `resend_pending`, `dock_trip` and `task_sensor` as attributes.
+
+Dispatches, activity changes and the end of a run also log a `robot:` report
+from the vacuum's own entities: fan speed, status, cleaning time and area, and
+the cleaning/mop mode selects. To check that heavy mode really ran extra passes,
+compare the cleaning time at the end of a heavy run with a normal run of the
+same room; a fan speed or mop mode of `custom`/`smart_mode` means the vacuum's
+own per-room settings may override the pass count.
 
 For the card, add `debug: true` to its config (or run
 `localStorage.setItem("vacuum-queue-card-debug", "1")` in the browser console)

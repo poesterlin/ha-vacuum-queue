@@ -172,12 +172,14 @@ async def test_roborock_dock_trip_waits_for_cleaning_sensor(
     assert hass.states.get(skip).attributes["queue_active"] is False
 
 
-async def test_heavy_mode_sends_per_room_segment_command(
+async def test_heavy_mode_runs_each_pass_as_its_own_task(
     hass: HomeAssistant,
     roborock_entry: MockConfigEntry,
+    room_config: list[dict[str, Any]],
     vacuum_calls: list[ServiceCall],
 ) -> None:
     entry = roborock_entry
+    kitchen, bath = (room["area_id"] for room in room_config)  # 2x and 3x
     await hass.services.async_call(
         "switch",
         "turn_on",
@@ -194,22 +196,40 @@ async def test_heavy_mode_sends_per_room_segment_command(
         DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
     )
 
-    # clean_area cannot carry per-room parameters, and Roborock accepts a
-    # single object in app_segment_clean params, so heavy mode dispatches one
-    # pass-count batch at a time and advances once the first batch finishes.
-    assert [c.service for c in vacuum_calls] == ["send_command"]
-    assert vacuum_calls[0].data["params"] == [{"segments": [16], "repeat": 2}]
+    async def run_task(*rooms: str) -> None:
+        hass.states.async_set(VACUUM, "cleaning")
+        hass.states.async_set(TASK_SENSOR, "on")
+        await hass.async_block_till_done()
+        for tracker_value in rooms:
+            hass.states.async_set(TRACKER, tracker_value)
+            await hass.async_block_till_done()
+        hass.states.async_set(VACUUM, "returning")
+        await hass.async_block_till_done()
+        hass.states.async_set(TRACKER, "library")  # the dock's room
+        hass.states.async_set(VACUUM, "docked")
+        await hass.async_block_till_done()
+        hass.states.async_set(TASK_SENSOR, "off")
+        await hass.async_block_till_done()
 
-    hass.states.async_set(VACUUM, "cleaning")
-    hass.states.async_set(TASK_SENSOR, "on")
-    await hass.async_block_till_done()
+    # Some Roborock setups ignore app_segment_clean's repeat, so every pass is
+    # a separate single-pass command sent once the vacuum ends its task.
+    def area_calls() -> list[list[str]]:
+        assert {c.service for c in vacuum_calls} == {"clean_area"}
+        return [c.data["cleaning_area_id"] for c in vacuum_calls]
 
-    hass.states.async_set(VACUUM, "returning")
-    hass.states.async_set(TASK_SENSOR, "off")
-    await hass.async_block_till_done()
-
-    assert [c.service for c in vacuum_calls] == ["send_command", "send_command"]
-    assert vacuum_calls[1].data["params"] == [{"segments": [17], "repeat": 3}]
+    assert area_calls() == [[kitchen, bath]]
+    await run_task("kitchen", "bath")
+    assert area_calls() == [[kitchen, bath], [kitchen, bath]]
+    await run_task("kitchen", "bath")
+    assert area_calls() == [[kitchen, bath], [kitchen, bath], [bath]]
+    await run_task("bath")
+    assert len(vacuum_calls) == 3
+    assert all(
+        hass.states.get(s).state == "off" for s in _room_switches(hass, entry)
+    )
+    assert hass.states.get(_button(hass, entry, "skip")).attributes[
+        "queue_active"
+    ] is False
 
 
 async def test_service_for_unknown_vacuum_raises(
@@ -325,3 +345,58 @@ async def test_disabled_entity_does_not_receive_updates(
     )
     assert hass.states.get(switches[1]).state == "on"
     assert "listener failed" not in caplog.text
+
+
+async def test_run_logs_robot_report(
+    hass: HomeAssistant,
+    roborock_task_sensor: str,
+    entry_factory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Dispatch and run end log the robot's own time, area and modes."""
+    registry = er.async_get(hass)
+    device_id = registry.async_get(VACUUM).device_id
+    report = {
+        ("sensor", "cleaning_time"): ("robo_cleaning_time", "5.2", "min"),
+        ("sensor", "cleaning_area"): ("robo_cleaning_area", "7.5", "m²"),
+        ("select", "mop_mode"): ("robo_mop_mode", "custom", None),
+    }
+    for (domain, key), (object_id, value, unit) in report.items():
+        created = registry.async_get_or_create(
+            domain,
+            "roborock",
+            f"{key}_duid",
+            device_id=device_id,
+            suggested_object_id=object_id,
+            translation_key=key,
+        )
+        hass.states.async_set(
+            created.entity_id, value, {"unit_of_measurement": unit} if unit else {}
+        )
+    caplog.set_level("DEBUG", logger="custom_components.vacuum_queue")
+    entry = await entry_factory()
+    hass.states.async_set(VACUUM, "docked", {"fan_speed": "max"})
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": _room_switches(hass, entry)}, blocking=True
+    )
+    await hass.services.async_call(
+        DOMAIN, "start", {"vacuum_entity_id": VACUUM}, blocking=True
+    )
+    accepted = next(r for r in caplog.records if "accepted; robot:" in r.getMessage())
+    assert (
+        "robot: fan_speed='max' cleaning_time='5.2 min' "
+        "cleaning_area='7.5 m²' mop_mode='custom';"
+    ) in accepted.getMessage()
+
+    hass.states.async_set(TASK_SENSOR, "on")
+    hass.states.async_set(VACUUM, "cleaning", {"fan_speed": "max"})
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.robo_cleaning_time", "11.0", {"unit_of_measurement": "min"})
+    hass.states.async_set(VACUUM, "returning", {"fan_speed": "max"})
+    hass.states.async_set(VACUUM, "docked", {"fan_speed": "max"})
+    hass.states.async_set(TASK_SENSOR, "off")
+    await hass.async_block_till_done()
+    ended = next(r for r in caplog.records if "ended the run" in r.getMessage())
+    assert "cleaning_time='11.0 min'" in ended.getMessage()

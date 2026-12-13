@@ -99,6 +99,14 @@ class QueueState:
         self._return_requested = False
         self._dock_trip = False
         self._batch_split = False
+        # Heavy mode: planned passes per room, passes finished in this run,
+        # and rooms that finished a pass but still owe another one.  Those
+        # stay armed but wait for the vacuum to end its task before the
+        # next pass round is dispatched (``app_segment_clean``'s ``repeat``
+        # is ignored by some Roborock setups, so passes are separate runs).
+        self._pass_plan: dict[str, int] = {}
+        self._passes_done: dict[str, int] = {}
+        self._repeat_pending: set[str] = set()
         self._resend_pending = False
         self._safe_boundary_id: int | None = None
         self._dispatch_generation = 0
@@ -197,13 +205,59 @@ class QueueState:
         return self._batch_split
 
     @property
+    def repeat_pending_areas(self) -> frozenset[str]:
+        """Rooms waiting for their next heavy-mode pass round."""
+        return frozenset(self._repeat_pending)
+
+    @property
     def has_next_batch(self) -> bool:
-        """Whether armed rooms are waiting behind a split heavy-mode batch."""
-        return (
-            self._run_active
-            and self._batch_split
-            and bool(self._selected - set(self._issued_areas))
+        """Whether armed rooms wait for the current vacuum task to finish.
+
+        Either rooms owe another heavy-mode pass, or they sit behind a split
+        batch that only sent the leading rooms.
+        """
+        if not self._run_active:
+            return False
+        if self._repeat_pending:
+            return True
+        if any(
+            area_id in self._selected
+            and area_id not in self._completed
+            and self._passes_done.get(area_id, 0) + 1 < self._passes_for(area_id)
+            for area_id in self._issued_areas
+        ):
+            # The room being cleaned now owes a pass after this one.
+            return True
+        return self._batch_split and bool(
+            self._selected - set(self._issued_areas)
         )
+
+    def set_pass_plan(self, plan: Mapping[str, int]) -> bool:
+        """Set the passes each room runs; returns whether rooms completed.
+
+        Lowering the plan mid-run (heavy mode off) completes rooms that were
+        only waiting for a pass they no longer need.
+        """
+        self._pass_plan = {
+            area_id: max(1, int(passes))
+            for area_id, passes in plan.items()
+            if area_id in self._configured
+        }
+        done = [
+            area_id
+            for area_id in self._repeat_pending
+            if self._passes_done.get(area_id, 0) >= self._passes_for(area_id)
+        ]
+        for area_id in done:
+            self._repeat_pending.discard(area_id)
+            self._completed.add(area_id)
+            self._selected.discard(area_id)
+        if done:
+            _LOGGER.debug(
+                "Pass plan lowered: %s need no further pass", sorted(done)
+            )
+            self._revision += 1
+        return bool(done)
 
     @property
     def safe_boundary_id(self) -> int | None:
@@ -252,6 +306,12 @@ class QueueState:
             "return_requested": self._return_requested,
             "dock_trip": self._dock_trip,
             "batch_split": self._batch_split,
+            "passes": {
+                area_id: f"{self._passes_done.get(area_id, 0)}/"
+                f"{self._passes_for(area_id)}"
+                for area_id in sorted(self._selected | self._completed)
+            },
+            "repeat_pending": sorted(self._repeat_pending),
             "activity": self._activity,
             "observed": self._observed_area,
             "mapped": self._mapped_area,
@@ -275,7 +335,7 @@ class QueueState:
         Replacement commands retain that room in the request rather than
         silently dropping it.
         """
-        remaining = self._selected - self._completed
+        remaining = self._selected - self._completed - self._repeat_pending
 
         if not remaining:
             return []
@@ -307,6 +367,8 @@ class QueueState:
         self._return_requested = False
         self._dock_trip = False
         self._batch_split = False
+        self._passes_done.clear()
+        self._repeat_pending.clear()
         self._resend_pending = False
         self._safe_boundary_id = None
         self._dispatch_generation += 1
@@ -401,6 +463,9 @@ class QueueState:
             if not changed:
                 return False
             self._selected.add(area_id)
+            if area_id in self._completed:
+                # Re-armed after it finished: clean it from scratch.
+                self._passes_done.pop(area_id, None)
             self._completed.discard(area_id)
             if self._run_active:
                 self._resend_pending = not self._replacement_is_current()
@@ -416,6 +481,8 @@ class QueueState:
             return False
         self._selected.remove(area_id)
         self._completed.discard(area_id)
+        self._repeat_pending.discard(area_id)
+        self._passes_done.pop(area_id, None)
         # Keep queued areas in the effective command until a replacement is
         # accepted.  This lets add/remove toggles coalesce and makes pending
         # state reflect the command the device actually received.
@@ -443,6 +510,8 @@ class QueueState:
 
         self._selected.discard(target)
         self._completed.discard(target)
+        self._repeat_pending.discard(target)
+        self._passes_done.pop(target, None)
         self._last_cleaned[target] = (
             completed_at if completed_at is not None else time.time()
         )
@@ -567,8 +636,7 @@ class QueueState:
             or area_id == new_area
         ):
             return None
-        self._completed.add(area_id)
-        self._selected.remove(area_id)
+        self._finish_pass(area_id)
         self._issued_areas = tuple(
             issued for issued in self._issued_areas if issued != area_id
         )
@@ -651,15 +719,29 @@ class QueueState:
     def complete_issued_batch(
         self, *, completed_at: float | None = None
     ) -> DispatchRequest | None:
-        """Complete a finished heavy-mode batch and plan the remaining rooms."""
+        """Finish the vacuum's task and plan the next pass round or batch.
+
+        Rooms still issued when the task ends finished their pass.  Rooms that
+        owe another pass are armed again for the next round.
+        """
         if not self.has_next_batch:
             return None
         timestamp = completed_at if completed_at is not None else time.time()
         for area_id in tuple(self._issued_areas):
-            if area_id in self._selected and area_id not in self._completed:
-                self._completed.add(area_id)
-                self._selected.remove(area_id)
+            if (
+                area_id in self._selected
+                and area_id not in self._completed
+                and area_id not in self._repeat_pending
+            ):
+                self._finish_pass(area_id)
                 self._last_cleaned[area_id] = timestamp
+        if self._repeat_pending:
+            _LOGGER.debug(
+                "Next pass round for %s (passes %s)",
+                sorted(self._repeat_pending),
+                {a: self._passes_done.get(a, 0) for a in sorted(self._repeat_pending)},
+            )
+        self._repeat_pending.clear()
         self._issued_areas = ()
         self._in_flight_area = None
         self._dock_trip = False
@@ -699,19 +781,6 @@ class QueueState:
             self._resend_pending = True
             self._safe_boundary_id = None
 
-    def mark_command_changed(self) -> bool:
-        """Mark the issued command stale after a non-room change.
-
-        Heavy mode alters the per-room command parameters without altering the
-        room list, so room-list comparisons cannot detect it.  Returns whether
-        an active run now needs a replacement command.
-        """
-        if not self._run_active or not self._selected:
-            return False
-        self._resend_pending = True
-        self._safe_boundary_id = None
-        return True
-
     def request_return(self) -> None:
         """Stop issuing queue commands after a return request succeeds."""
         if not self._run_active and not self._resend_pending:
@@ -725,6 +794,8 @@ class QueueState:
         self._safe_boundary_id = None
         self._dispatch_generation += 1
         self._completed.clear()
+        self._repeat_pending.clear()
+        self._passes_done.clear()
         self._issued_areas = ()
         self._in_flight_area = None
 
@@ -739,6 +810,8 @@ class QueueState:
         self._safe_boundary_id = None
         self._dispatch_generation += 1
         self._completed.clear()
+        self._repeat_pending.clear()
+        self._passes_done.clear()
         self._issued_areas = ()
         self._in_flight_area = None
 
@@ -759,6 +832,8 @@ class QueueState:
         self._mapped_area = None
         self._selected.clear()
         self._completed.clear()
+        self._repeat_pending.clear()
+        self._passes_done.clear()
         self._issued_areas = ()
         self._in_flight_area = None
         self._run_active = False
@@ -771,17 +846,37 @@ class QueueState:
         if (
             area_id not in self._selected
             or area_id in self._completed
+            or area_id in self._repeat_pending
             or self._in_flight_area != area_id
         ):
             return None
-        self._completed.add(area_id)
-        self._selected.remove(area_id)
+        self._finish_pass(area_id)
         self._issued_areas = tuple(
             issued for issued in self._issued_areas if issued != area_id
         )
         self._last_cleaned[area_id] = completed_at
         self._revision += 1
         return area_id
+
+    def _passes_for(self, area_id: str) -> int:
+        return self._pass_plan.get(area_id, 1)
+
+    def _finish_pass(self, area_id: str) -> None:
+        """Count one finished pass; complete the room or hold it for another."""
+        done = self._passes_done.get(area_id, 0) + 1
+        self._passes_done[area_id] = done
+        if done < self._passes_for(area_id):
+            self._repeat_pending.add(area_id)
+            _LOGGER.debug(
+                "Room %r finished pass %s of %s; another pass follows once "
+                "the vacuum ends this task",
+                area_id,
+                done,
+                self._passes_for(area_id),
+            )
+            return
+        self._completed.add(area_id)
+        self._selected.discard(area_id)
 
     def _next_issued_area(self) -> str | None:
         """Return the first room in the issued command that is still armed."""

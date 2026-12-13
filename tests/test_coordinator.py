@@ -126,6 +126,7 @@ def find_task_sensor(hass, entity_id):
 mapping.DerivedMapping = DerivedMapping
 mapping.async_derive_mapping = async_derive_mapping
 mapping.find_task_sensor = find_task_sensor
+mapping.find_diagnostic_entities = lambda hass, entity_id: {}
 sys.modules[mapping.__name__] = mapping
 
 store = types.ModuleType(f"{PACKAGE_NAME}.store")
@@ -895,7 +896,47 @@ class HeavyModeTests(CoordinatorTestCase):
         configured[2]["heavy_passes"] = 3
         return configured
 
-    async def test_heavy_mode_sends_per_room_profiles(self) -> None:
+    def with_task_sensor(self) -> None:
+        TASK_SENSORS["vacuum.test"] = "binary_sensor.test_cleaning"
+        self.hass.states["binary_sensor.test_cleaning"] = FakeState("off")
+
+    async def set_activity(self, coordinator: Any, activity: str) -> None:
+        await coordinator._async_vacuum_changed(
+            Event({"new_state": FakeState(activity)})
+        )
+
+    async def set_task(self, coordinator: Any, value: str) -> None:
+        old = self.hass.states["binary_sensor.test_cleaning"]
+        self.hass.states["binary_sensor.test_cleaning"] = FakeState(value)
+        coordinator._async_task_sensor_changed(
+            Event({"old_state": old, "new_state": FakeState(value)})
+        )
+        if coordinator._background_tasks:
+            await asyncio.gather(*tuple(coordinator._background_tasks))
+
+    async def move(self, coordinator: Any, tracker_value: str) -> None:
+        await coordinator._async_tracker_changed(
+            Event({"new_state": FakeState(tracker_value)})
+        )
+
+    async def finish_task(self, coordinator: Any) -> None:
+        """The vacuum ends its task: heads home, then the sensor turns off."""
+        await self.set_activity(coordinator, "returning")
+        await self.set_activity(coordinator, "docked")
+        await self.set_task(coordinator, "off")
+
+    async def begin_task(self, coordinator: Any) -> None:
+        await self.set_activity(coordinator, "cleaning")
+        await self.set_task(coordinator, "on")
+
+    def area_calls(self, coordinator: Any) -> list[list[str]]:
+        return [
+            call[2]["cleaning_area_id"]
+            for call in coordinator.hass.services.calls
+            if call[1] == "clean_area"
+        ]
+
+    async def test_heavy_mode_sends_every_room_as_one_single_pass(self) -> None:
         coordinator = self.make_coordinator(
             selected={"living_room", "kitchen", "bedroom"},
             current="living_room",
@@ -904,43 +945,154 @@ class HeavyModeTests(CoordinatorTestCase):
         await coordinator.async_set_heavy_mode(True)
         await coordinator.async_start()
 
-        # clean_area cannot carry per-room parameters, and Roborock only
-        # accepts a single dict in app_segment_clean params, so heavy mode
-        # dispatches one pass-count batch at a time.
-        self.assertEqual(self.service_names(coordinator), ["send_command"])
+        # The vacuum may ignore app_segment_clean's repeat, so the first
+        # pass covers all rooms and later passes are separate commands.
+        self.assertEqual(self.service_names(coordinator), ["clean_area"])
         self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [16], "repeat": 2}],
+            self.area_calls(coordinator), [["living_room", "kitchen", "bedroom"]]
         )
-        self.assertEqual(coordinator._state.issued_areas, ("living_room",))
         self.assertTrue(coordinator._state.has_next_batch)
         self.assertTrue(coordinator.heavy_mode)
 
-    async def test_adjacent_equal_profiles_share_one_entry(self) -> None:
+    async def test_single_room_runs_its_second_pass_after_the_task_ends(
+        self,
+    ) -> None:
+        self.with_task_sensor()
         configured = self.heavy_rooms()
         configured[1]["heavy_passes"] = 2
         coordinator = self.make_coordinator(
-            selected={"living_room", "kitchen", "bedroom"},
-            current="living_room",
-            room_config=configured,
+            selected={"kitchen"}, current="bedroom", room_config=configured
         )
+        coordinator._refresh_task_sensor()
         await coordinator.async_set_heavy_mode(True)
         await coordinator.async_start()
+        await self.begin_task(coordinator)
+        await self.move(coordinator, "kitchen")
 
-        self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [16, 17], "repeat": 2}],
+        # Mid-pass mop wash: the task sensor stays on, nothing is resent.
+        await self.set_activity(coordinator, "returning")
+        await self.set_activity(coordinator, "docked")
+        await self.set_activity(coordinator, "cleaning")
+        self.assertEqual(len(coordinator.hass.services.calls), 1)
+
+        # Pass 1 ends; leaving the room on the way home is not progress.
+        await self.set_activity(coordinator, "returning")
+        await self.move(coordinator, "bedroom")
+        await self.set_activity(coordinator, "docked")
+        self.assertTrue(coordinator.is_room_on("kitchen"))
+        await self.set_task(coordinator, "off")
+
+        self.assertEqual(self.area_calls(coordinator), [["kitchen"], ["kitchen"]])
+        self.assertTrue(coordinator.is_active)
+        self.assertTrue(coordinator.is_room_on("kitchen"))
+        self.assertFalse(coordinator._state.has_next_batch)
+
+        # Pass 2 ends: the run is over, no third command.
+        await self.begin_task(coordinator)
+        await self.move(coordinator, "kitchen")
+        await self.finish_task(coordinator)
+        self.assertFalse(coordinator.is_active)
+        self.assertFalse(coordinator.is_room_on("kitchen"))
+        self.assertEqual(len(coordinator.hass.services.calls), 2)
+
+    async def test_pass_rounds_follow_each_rooms_pass_count(self) -> None:
+        self.with_task_sensor()
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen", "bedroom"},
+            current="bedroom",
+            room_config=self.heavy_rooms(),
         )
+        coordinator._refresh_task_sensor()
+        await coordinator.async_set_heavy_mode(True)
+        await coordinator.async_start()
         self.assertEqual(
-            coordinator._state.issued_areas, ("living_room", "kitchen")
+            self.area_calls(coordinator), [["bedroom", "living_room", "kitchen"]]
         )
+
+        # Round 1: rooms that owe passes stay armed, kitchen (1x) is done.
+        await self.begin_task(coordinator)
+        await self.move(coordinator, "living")
+        await self.move(coordinator, "kitchen")
+        self.assertTrue(coordinator.is_room_on("bedroom"))
+        self.assertTrue(coordinator.is_room_on("living_room"))
+        self.assertEqual(
+            self.service_names(coordinator), ["clean_area"]
+        )  # no pause/resend mid-task
+        await self.finish_task(coordinator)
+        self.assertFalse(coordinator.is_room_on("kitchen"))
+        self.assertEqual(
+            self.area_calls(coordinator)[-1], ["bedroom", "living_room"]
+        )
+
+        # Round 2: living_room (2x) is done, bedroom (3x) needs one more.
+        await self.begin_task(coordinator)
+        await self.move(coordinator, "bedroom")
+        await self.move(coordinator, "living")
+        await self.finish_task(coordinator)
+        self.assertFalse(coordinator.is_room_on("living_room"))
+        self.assertEqual(self.area_calls(coordinator)[-1], ["bedroom"])
+
+        # Round 3 ends the run.
+        await self.begin_task(coordinator)
+        await self.move(coordinator, "bedroom")
+        await self.finish_task(coordinator)
+        self.assertFalse(coordinator.is_active)
+        self.assertFalse(coordinator.is_room_on("bedroom"))
+        self.assertEqual(len(coordinator.hass.services.calls), 3)
+
+    async def test_heavy_mode_toggle_mid_run_only_changes_future_passes(
+        self,
+    ) -> None:
+        self.with_task_sensor()
+        configured = self.heavy_rooms()
+        coordinator = self.make_coordinator(
+            selected={"living_room"}, current="bedroom", room_config=configured
+        )
+        coordinator._refresh_task_sensor()
+        await coordinator.async_start()
+        await self.begin_task(coordinator)
+        self.assertFalse(coordinator._state.has_next_batch)
+
+        await coordinator.async_set_heavy_mode(True)
+        self.assertIsNone(coordinator._resend_task)
         self.assertTrue(coordinator._state.has_next_batch)
+        await coordinator.async_set_heavy_mode(False)
+        self.assertFalse(coordinator._state.has_next_batch)
+        await coordinator.async_set_heavy_mode(True)
 
-    async def test_map_prefixed_derived_segments_use_the_room_id(self) -> None:
+        await self.finish_task(coordinator)
+        self.assertEqual(
+            self.area_calls(coordinator), [["living_room"], ["living_room"]]
+        )
+
+    async def test_disabling_heavy_mode_drops_pending_passes(self) -> None:
+        self.with_task_sensor()
         coordinator = self.make_coordinator(
             selected={"living_room", "kitchen"},
             current="living_room",
             room_config=self.heavy_rooms(),
+        )
+        coordinator._refresh_task_sensor()
+        await coordinator.async_set_heavy_mode(True)
+        await coordinator.async_start()
+        await self.begin_task(coordinator)
+        await self.move(coordinator, "kitchen")
+        self.assertTrue(coordinator.is_room_on("living_room"))
+
+        await coordinator.async_set_heavy_mode(False)
+        self.assertFalse(coordinator.is_room_on("living_room"))
+        await self.finish_task(coordinator)
+        self.assertFalse(coordinator.is_active)
+        self.assertEqual(len(coordinator.hass.services.calls), 1)
+
+    async def test_fallback_segments_use_a_single_pass(self) -> None:
+        coordinator = self.make_coordinator(
+            selected={"living_room", "kitchen"},
+            current="living_room",
+            room_config=self.heavy_rooms(),
+        )
+        coordinator.hass.services.fail(
+            "vacuum", "clean_area", HomeAssistantError("unsupported")
         )
         coordinator._derived.area_to_segments["living_room"] = ["0_3"]
         await coordinator.async_set_heavy_mode(True)
@@ -948,8 +1100,9 @@ class HeavyModeTests(CoordinatorTestCase):
 
         self.assertEqual(
             coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [16, 3], "repeat": 2}],
+            [{"segments": [16, 3, 17], "repeat": 1}],
         )
+        self.assertTrue(coordinator._state.has_next_batch)
 
     async def test_normal_mode_keeps_the_native_area_service(self) -> None:
         coordinator = self.make_coordinator(
@@ -965,198 +1118,36 @@ class HeavyModeTests(CoordinatorTestCase):
             coordinator.hass.services.calls[-1][2]["cleaning_area_id"],
             ["living_room", "kitchen"],
         )
+        self.assertFalse(coordinator._state.has_next_batch)
 
-    async def test_enabling_heavy_mode_replaces_the_running_command(self) -> None:
+    async def test_no_task_sensor_runs_next_pass_after_dock_grace(self) -> None:
+        coordinator_module.DOCK_TRIP_GRACE_SECONDS = 0
         coordinator = self.make_coordinator(
-            selected={"living_room", "kitchen"},
-            current="living_room",
-            activity="cleaning",
-            room_config=self.heavy_rooms(),
-        )
-        await coordinator.async_start()
-        self.assertEqual(self.service_names(coordinator), ["clean_area"])
-
-        await coordinator.async_set_heavy_mode(True)
-        task = coordinator._resend_task
-        self.assertIsNotNone(task)
-        await asyncio.wait_for(task, timeout=0.5)
-
-        self.assertEqual(
-            self.service_names(coordinator), ["clean_area", "send_command"]
-        )
-        self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [16], "repeat": 2}],
-        )
-        self.assertFalse(coordinator._state.resend_pending)
-        self.assertTrue(coordinator._state.has_next_batch)
-
-    async def test_heavy_mode_advances_batches_when_task_sensor_turns_off(
-        self,
-    ) -> None:
-        TASK_SENSORS["vacuum.test"] = "binary_sensor.test_cleaning"
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("off")
-        coordinator = self.make_coordinator(
-            selected={"living_room", "kitchen", "bedroom"},
+            selected={"living_room"},
             current="bedroom",
-            activity="docked",
-            room_config=self.heavy_rooms(),
-        )
-        coordinator._refresh_task_sensor()
-        await coordinator.async_set_heavy_mode(True)
-        await coordinator.async_start()
-
-        # Batch 1 starts with bedroom (current room, 3x).
-        self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [18], "repeat": 3}],
-        )
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("cleaning")})
-        )
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("on")
-        coordinator._async_task_sensor_changed(
-            Event(
-                {
-                    "old_state": FakeState("off"),
-                    "new_state": FakeState("on"),
-                }
-            )
-        )
-
-        # Mid-batch mop wash: returning while task sensor stays on must NOT
-        # advance to batch 2.
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("returning")})
-        )
-        self.assertEqual(len(coordinator.hass.services.calls), 1)
-        self.assertTrue(coordinator.is_dock_trip)
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("cleaning")})
-        )
-
-        # Batch 1 finishes: returning, then task sensor turns off.
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("returning")})
-        )
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("off")
-        coordinator._async_task_sensor_changed(
-            Event(
-                {
-                    "old_state": FakeState("on"),
-                    "new_state": FakeState("off"),
-                }
-            )
-        )
-        if coordinator._background_tasks:
-            await asyncio.gather(*tuple(coordinator._background_tasks))
-
-        # Batch 2 (living_room, 2x) was dispatched and bedroom was completed.
-        self.assertFalse(coordinator.is_room_on("bedroom"))
-        self.assertTrue(coordinator.is_room_on("living_room"))
-        self.assertTrue(coordinator.is_room_on("kitchen"))
-        self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [16], "repeat": 2}],
-        )
-        self.assertTrue(coordinator._state.has_next_batch)
-
-        # Batch 2 runs and finishes -> Batch 3 (kitchen, 1x).
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("cleaning")})
-        )
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("on")
-        coordinator._async_task_sensor_changed(
-            Event(
-                {
-                    "old_state": FakeState("off"),
-                    "new_state": FakeState("on"),
-                }
-            )
-        )
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("returning")})
-        )
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("off")
-        coordinator._async_task_sensor_changed(
-            Event(
-                {
-                    "old_state": FakeState("on"),
-                    "new_state": FakeState("off"),
-                }
-            )
-        )
-        if coordinator._background_tasks:
-            await asyncio.gather(*tuple(coordinator._background_tasks))
-
-        self.assertFalse(coordinator.is_room_on("living_room"))
-        self.assertTrue(coordinator.is_room_on("kitchen"))
-        self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [17], "repeat": 1}],
-        )
-        self.assertFalse(coordinator._state.has_next_batch)
-
-        # Final batch finishes -> run ends cleanly without another dispatch.
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("cleaning")})
-        )
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("on")
-        coordinator._async_task_sensor_changed(
-            Event({"old_state": FakeState("off"), "new_state": FakeState("on")})
-        )
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("returning")})
-        )
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("off")
-        coordinator._async_task_sensor_changed(
-            Event({"old_state": FakeState("on"), "new_state": FakeState("off")})
-        )
-        self.assertFalse(coordinator.is_active)
-        self.assertFalse(coordinator.is_room_on("kitchen"))
-        self.assertEqual(len(coordinator.hass.services.calls), 3)
-
-    async def test_heavy_mode_advances_when_tracker_leaves_batch_while_cleaning(
-        self,
-    ) -> None:
-        coordinator = self.make_coordinator(
-            selected={"living_room", "kitchen"},
-            current="living_room",
-            activity="cleaning",
             room_config=self.heavy_rooms(),
         )
         await coordinator.async_set_heavy_mode(True)
         await coordinator.async_start()
-        self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [16], "repeat": 2}],
-        )
-
-        # Leaving living_room into kitchen finishes batch 1 and triggers a
-        # debounced replacement for batch 2 (kitchen, 1x).
-        await coordinator._async_tracker_changed(
-            Event({"new_state": FakeState("kitchen")})
-        )
-        task = coordinator._resend_task
-        self.assertIsNotNone(task)
-        assert task is not None
-        await asyncio.wait_for(task, timeout=0.5)
+        await self.set_activity(coordinator, "cleaning")
+        await self.move(coordinator, "living")
+        await self.set_activity(coordinator, "returning")
+        await self.set_activity(coordinator, "docked")
+        timer = coordinator._dock_timer
+        self.assertIsNotNone(timer)
+        await asyncio.wait_for(timer, timeout=0.5)
+        if coordinator._background_tasks:
+            await asyncio.gather(*tuple(coordinator._background_tasks))
 
         self.assertEqual(
-            self.service_names(coordinator),
-            ["send_command", "pause", "send_command"],
+            self.area_calls(coordinator), [["living_room"], ["living_room"]]
         )
-        self.assertEqual(
-            coordinator.hass.services.calls[-1][2]["params"],
-            [{"segments": [17], "repeat": 1}],
-        )
-        self.assertFalse(coordinator._state.has_next_batch)
+        self.assertTrue(coordinator.is_active)
 
     async def test_heavy_mode_immediate_abort_without_starting_does_not_advance(
         self,
     ) -> None:
-        TASK_SENSORS["vacuum.test"] = "binary_sensor.test_cleaning"
-        self.hass.states["binary_sensor.test_cleaning"] = FakeState("off")
+        self.with_task_sensor()
         coordinator = self.make_coordinator(
             selected={"living_room", "kitchen"},
             current="bedroom",
@@ -1166,15 +1157,11 @@ class HeavyModeTests(CoordinatorTestCase):
         coordinator._refresh_task_sensor()
         await coordinator.async_set_heavy_mode(True)
         await coordinator.async_start()
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("cleaning")})
-        )
+        await self.set_activity(coordinator, "cleaning")
 
         # Vacuum returns immediately while task sensor never turned on and
-        # no batch room was ever entered: end the run instead of looping.
-        await coordinator._async_vacuum_changed(
-            Event({"new_state": FakeState("returning")})
-        )
+        # no room was ever entered: end the run instead of looping.
+        await self.set_activity(coordinator, "returning")
         self.assertFalse(coordinator.is_active)
         self.assertEqual(len(coordinator.hass.services.calls), 1)
 

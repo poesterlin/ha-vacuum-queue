@@ -544,22 +544,6 @@ class QueueMutationTests(QueueTestCase):
         self.assertEqual(state.selected_areas, frozenset({"kitchen"}))
         self.assertIsNone(state.in_flight_area)
 
-    def test_command_change_marks_only_active_runs(self) -> None:
-        idle = self.state({"living_room"})
-        self.assertFalse(idle.mark_command_changed())
-        self.assertFalse(idle.resend_pending)
-
-        state, _ = self.started({"living_room", "kitchen"}, current="living_room")
-        self.assertFalse(state.resend_pending)
-        self.assertTrue(state.mark_command_changed())
-        self.assertTrue(state.resend_pending)
-        self.assertIsNone(state.safe_boundary_id)
-        # The room list is untouched; only the command parameters changed.
-        self.assertEqual(
-            state.selected_areas, frozenset({"living_room", "kitchen"})
-        )
-        self.assertEqual(state.issued_areas, ("living_room", "kitchen"))
-
     def test_split_batch_keeps_later_rooms_without_interrupting_current_batch(
         self,
     ) -> None:
@@ -591,6 +575,95 @@ class QueueMutationTests(QueueTestCase):
         self.assertEqual(state.selected_areas, frozenset({"hall"}))
         self.assertEqual(state.last_cleaned["kitchen"], 200)
         self.assertFalse(state.has_next_batch)
+
+
+class PassTests(QueueTestCase):
+    def heavy(self, selected: set[str], plan: dict[str, int], **kwargs):
+        state = self.state(selected, **kwargs)
+        state.set_pass_plan(plan)
+        request = state.start()
+        state.dispatch_succeeded(request)
+        return state, request
+
+    def test_finished_pass_keeps_room_armed_without_a_resend(self) -> None:
+        state, request = self.heavy(
+            {"living_room", "kitchen"},
+            {"living_room": 2, "kitchen": 1},
+            current="living_room",
+        )
+        self.assertEqual(request.areas, ("living_room", "kitchen"))
+
+        step = state.observe("kitchen", completed_at=100)
+        self.assertEqual(step.completed_area, "living_room")
+        self.assertIn("living_room", state.selected_areas)
+        self.assertEqual(state.repeat_pending_areas, frozenset({"living_room"}))
+        self.assertEqual(state.remaining_areas(), ["kitchen"])
+        self.assertFalse(state.resend_pending)
+        self.assertFalse(step.run_exhausted)
+        self.assertTrue(state.has_next_batch)
+
+        next_req = state.complete_issued_batch(completed_at=200)
+        assert next_req is not None
+        self.assertEqual(next_req.areas, ("living_room",))
+        self.assertEqual(state.selected_areas, frozenset({"living_room"}))
+        self.assertEqual(state.repeat_pending_areas, frozenset())
+        state.dispatch_succeeded(next_req)
+        self.assertFalse(state.has_next_batch)
+
+    def test_room_still_in_its_first_pass_owes_another(self) -> None:
+        state, _ = self.heavy({"kitchen"}, {"kitchen": 2}, current="hall")
+        self.assertTrue(state.has_next_batch)
+        next_req = state.complete_issued_batch(completed_at=100)
+        assert next_req is not None
+        self.assertEqual(next_req.areas, ("kitchen",))
+        self.assertEqual(state.last_cleaned["kitchen"], 100)
+
+    def test_switching_off_or_skipping_drops_pending_passes(self) -> None:
+        state, _ = self.heavy(
+            {"living_room", "kitchen", "hall"},
+            {"living_room": 2, "kitchen": 2, "hall": 1},
+            current="living_room",
+        )
+        state.observe("kitchen", completed_at=100)
+        self.assertIn("living_room", state.repeat_pending_areas)
+        self.assertTrue(state.set_room("living_room", False))
+        self.assertEqual(state.repeat_pending_areas, frozenset())
+
+        state.skip("kitchen", completed_at=110)
+        self.assertNotIn("kitchen", state.selected_areas)
+        self.assertEqual(state.remaining_areas(), ["hall"])
+
+    def test_rearming_a_completed_room_starts_its_passes_over(self) -> None:
+        state, _ = self.heavy(
+            {"living_room", "kitchen"},
+            {"living_room": 1, "kitchen": 1},
+            current="living_room",
+        )
+        state.observe("kitchen", completed_at=100)
+        self.assertIn("living_room", state.completed_areas)
+        state.set_pass_plan({"living_room": 2, "kitchen": 1})
+        self.assertTrue(state.set_room("living_room", True))
+        self.assertEqual(state.debug_snapshot()["passes"]["living_room"], "0/2")
+
+    def test_lowering_the_plan_completes_waiting_rooms(self) -> None:
+        state, _ = self.heavy(
+            {"living_room", "kitchen"},
+            {"living_room": 2, "kitchen": 1},
+            current="living_room",
+        )
+        state.observe("kitchen", completed_at=100)
+        self.assertTrue(state.set_pass_plan({"living_room": 1, "kitchen": 1}))
+        self.assertNotIn("living_room", state.selected_areas)
+        self.assertFalse(state.has_next_batch)
+
+    def test_home_flush_clears_pass_state(self) -> None:
+        state, _ = self.heavy({"kitchen"}, {"kitchen": 2}, current="hall")
+        state.observe("kitchen")
+        state.observe("hall")
+        state.request_return()
+        state.update_activity("docked")
+        self.assertEqual(state.repeat_pending_areas, frozenset())
+        self.assertEqual(state.debug_snapshot()["passes"], {})
 
 
 class ActivityTests(QueueTestCase):
