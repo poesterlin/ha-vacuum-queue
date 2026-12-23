@@ -98,6 +98,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = False
         self._dock_trip = False
+        self._task_dispatched = False
         self._batch_split = False
         # Heavy mode: planned passes per room, passes finished in this run,
         # and rooms that finished a pass but still owe another one.  Those
@@ -213,8 +214,8 @@ class QueueState:
     def has_next_batch(self) -> bool:
         """Whether armed rooms wait for the current vacuum task to finish.
 
-        Either rooms owe another heavy-mode pass, or they sit behind a split
-        batch that only sent the leading rooms.
+        Rooms may owe another pass, have been added after dispatch, or
+        be waiting behind a split batch.
         """
         if not self._run_active:
             return False
@@ -228,8 +229,10 @@ class QueueState:
         ):
             # The room being cleaned now owes a pass after this one.
             return True
-        return self._batch_split and bool(
-            self._selected - set(self._issued_areas)
+        # The tracker can exhaust the issued list before the task ends.
+        # A newly prepared command still awaiting acceptance is not a task.
+        return self._task_dispatched and bool(
+            self._selected.difference(self._issued_areas)
         )
 
     def set_pass_plan(self, plan: Mapping[str, int]) -> bool:
@@ -366,6 +369,7 @@ class QueueState:
         self._mapped_area = self._observed_area
         self._return_requested = False
         self._dock_trip = False
+        self._task_dispatched = False
         self._batch_split = False
         self._passes_done.clear()
         self._repeat_pending.clear()
@@ -419,6 +423,7 @@ class QueueState:
             if issued_areas is not None
             else tuple(request.areas)
         )
+        self._task_dispatched = True
         self._batch_split = bool(batch_split)
         self._dock_trip = False
 
@@ -446,6 +451,7 @@ class QueueState:
             _LOGGER.debug("Start command failed; the run is not active")
             self._run_active = False
             self._return_requested = False
+            self._task_dispatched = False
             self._batch_split = False
             self._issued_areas = ()
             self._in_flight_area = None
@@ -523,6 +529,9 @@ class QueueState:
         self._resend_pending = True
         self._safe_boundary_id = None
         self._revision += 1
+        # Skipping the last room ends this pass, not the whole run.
+        if self._repeat_pending and not self.remaining_areas():
+            return self.complete_issued_batch(completed_at=completed_at)
         return self.prepare_dispatch("skip")
 
     def observe(
@@ -745,16 +754,21 @@ class QueueState:
         self._issued_areas = ()
         self._in_flight_area = None
         self._dock_trip = False
+        self._task_dispatched = False
         self._batch_split = False
         self._safe_boundary_id = None
         self._resend_pending = True
         self._revision += 1
         return self.prepare_dispatch("next_batch")
 
-    def finish_dock_trip(self) -> bool:
+    def finish_dock_trip(self, *, task_seen: bool = False) -> bool:
         """End a run whose dock trip turned out to be the end of the task."""
         if not self._dock_trip:
             return False
+        # Returning can precede the last tracker transition. Only credit
+        # the current assignment, and never an aborted start.
+        if task_seen and self._in_flight_area is not None:
+            self._complete_room(self._in_flight_area, completed_at=time.time())
         self.arrive_home()
         return True
 
@@ -789,6 +803,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = True
         self._dock_trip = False
+        self._task_dispatched = False
         self._batch_split = False
         self._resend_pending = False
         self._safe_boundary_id = None
@@ -805,6 +820,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = True
         self._dock_trip = False
+        self._task_dispatched = False
         self._batch_split = False
         self._resend_pending = False
         self._safe_boundary_id = None
@@ -839,6 +855,7 @@ class QueueState:
         self._run_active = False
         self._return_requested = False
         self._dock_trip = False
+        self._task_dispatched = False
         self._batch_split = False
         self._resend_pending = False
 

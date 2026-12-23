@@ -1165,6 +1165,59 @@ class HeavyModeTests(CoordinatorTestCase):
         self.assertFalse(coordinator.is_active)
         self.assertEqual(len(coordinator.hass.services.calls), 1)
 
+    async def start_tracked_run(self, current, *others, heavy=False):
+        self.with_task_sensor()
+        coordinator = self.make_coordinator(
+            selected={current, *others}, current=current, room_config=self.heavy_rooms()
+        )
+        coordinator._refresh_task_sensor()
+        await coordinator.async_set_heavy_mode(heavy)
+        await coordinator.async_start()
+        await self.begin_task(coordinator)
+        return coordinator
+
+    async def test_skip_last_room_starts_pending_pass(self) -> None:
+        coordinator = await self.start_tracked_run("living_room", "kitchen", heavy=True)
+        await self.move(coordinator, "kitchen")
+        await coordinator.async_skip()
+        self.assertEqual(self.area_calls(coordinator)[-1], ["living_room"])
+        self.assertNotIn("return_to_base", self.service_names(coordinator))
+        await self.finish_task(coordinator)
+        self.assertFalse(coordinator.is_active)
+
+    async def test_add_room_without_another_tracker_boundary(self) -> None:
+        coordinator = await self.start_tracked_run("living_room")
+        await coordinator.handle_room_switch("kitchen", True)
+        await self.finish_task(coordinator)
+        self.assertEqual(self.area_calls(coordinator), [["living_room"], ["kitchen"]])
+        self.assertTrue(coordinator.is_room_on("kitchen"))
+
+    async def test_dock_before_debounced_replacement_keeps_added_room(self) -> None:
+        coordinator = await self.start_tracked_run("living_room")
+        await coordinator.handle_room_switch("kitchen", True)
+        await self.move(coordinator, "bedroom")
+        await self.finish_task(coordinator)
+        self.assertEqual(self.area_calls(coordinator), [["living_room"], ["kitchen"]])
+
+    async def test_final_room_recorded_without_tracker_exit(self) -> None:
+        coordinator = await self.start_tracked_run("kitchen")
+        await self.finish_task(coordinator)
+        self.assertIn("kitchen", coordinator._state.last_cleaned)
+        self.assertFalse(coordinator.is_active)
+
+    async def test_duplicate_task_end_only_advances_one_pass(self) -> None:
+        coordinator = await self.start_tracked_run("bedroom", heavy=True)
+        await self.set_activity(coordinator, "returning")
+        off = FakeState("off")
+        self.hass.states["binary_sensor.test_cleaning"] = off
+        for old in ("on", "off"):
+            coordinator._async_task_sensor_changed(
+                Event({"old_state": FakeState(old), "new_state": off})
+            )
+        await asyncio.gather(*tuple(coordinator._background_tasks))
+        self.assertEqual(self.area_calls(coordinator), [["bedroom"], ["bedroom"]])
+        self.assertTrue(coordinator._state.has_next_batch)
+
     async def test_heavy_mode_is_persisted(self) -> None:
         coordinator = self.make_coordinator(selected={"living_room"})
 

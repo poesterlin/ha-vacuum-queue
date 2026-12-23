@@ -934,7 +934,12 @@ class VacuumQueueCoordinator:
     async def _async_advance_batch(self, reason: str) -> None:
         try:
             async with self._operation_lock:
-                if self._unloading or not self._state.has_next_batch:
+                # Multiple sensor events can queue work for the same dock trip.
+                # The first advancement consumes it while holding this lock.
+                if self._unloading or not self._state.is_dock_trip:
+                    return
+                if not self._state.has_next_batch:
+                    self._finish_dock_trip(reason)
                     return
                 await self._async_cancel_resend()
                 self._cancel_dock_timer()
@@ -960,7 +965,7 @@ class VacuumQueueCoordinator:
             LOGGER.exception("Failed to dispatch the next heavy-mode pass round")
 
     def _finish_dock_trip(self, reason: str) -> None:
-        if not self._state.finish_dock_trip():
+        if not self._state.finish_dock_trip(task_seen=self._batch_task_seen):
             return
         LOGGER.debug(
             "[%s] Dock trip ended the run (%s); robot: %s; %s",
